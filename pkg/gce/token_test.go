@@ -1,6 +1,7 @@
 package gce
 
 import (
+	"strings"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -86,6 +87,354 @@ func TestTokenURLForProviderConfig(t *testing.T) {
 				},
 			},
 			wantTokenURL: "https://staging-gkeauth.googleapis.com/v60/projects/67890/locations/us-central1/tenants/example-tenant:generateTenantToken",
+		},
+		{
+			name:     "valid AuthConfig tokenURL matching gkeauth prod host succeeds",
+			tokenURL: "https://gkeauth.googleapis.com/v1/projects/12345/locations/us-central1/clusters/example-cluster:generateToken",
+			providerConfig: &providerconfigv1.ProviderConfig{
+				Spec: providerconfigv1.ProviderConfigSpec{
+					AuthConfig: &providerconfigv1.AuthConfig{
+						TokenURL: "https://gkeauth.googleapis.com/v1/projects/67890/locations/us-central1/tenants/example-tenant:generateTenantToken",
+					},
+				},
+			},
+			wantTokenURL: "https://gkeauth.googleapis.com/v1/projects/67890/locations/us-central1/tenants/example-tenant:generateTenantToken",
+		},
+		{
+			name:     "valid AuthConfig tokenURL on sandbox gkeauth host succeeds",
+			tokenURL: "https://preprod-gkeauth.sandbox.googleapis.com/v1/projects/12345/locations/us-central1/clusters/example-cluster:generateToken",
+			providerConfig: &providerconfigv1.ProviderConfig{
+				Spec: providerconfigv1.ProviderConfigSpec{
+					AuthConfig: &providerconfigv1.AuthConfig{
+						TokenURL: "https://devsandbox-us-c1-gkeauth.sandbox.googleapis.com/v1/projects/67890/locations/us-central1/tenants/example-tenant:generateTenantToken",
+					},
+				},
+			},
+			wantTokenURL: "https://devsandbox-us-c1-gkeauth.sandbox.googleapis.com/v1/projects/67890/locations/us-central1/tenants/example-tenant:generateTenantToken",
+		},
+		{
+			name:     "valid AuthConfig tokenURL matching custom universe existingTokenURL host succeeds",
+			tokenURL: "https://gkeauth.example-universe.internal/v1/projects/12345/locations/us-central1/clusters/example-cluster:generateToken",
+			providerConfig: &providerconfigv1.ProviderConfig{
+				Spec: providerconfigv1.ProviderConfigSpec{
+					AuthConfig: &providerconfigv1.AuthConfig{
+						TokenURL: "https://gkeauth.example-universe.internal/v1/projects/67890/locations/us-central1/tenants/example-tenant:generateTenantToken",
+					},
+				},
+			},
+			wantTokenURL: "https://gkeauth.example-universe.internal/v1/projects/67890/locations/us-central1/tenants/example-tenant:generateTenantToken",
+		},
+		{
+			name:     "valid AuthConfig tokenURL with generateTenantProjectToken suffix succeeds",
+			tokenURL: "https://gkeauth.googleapis.com/v1/projects/12345/locations/us-central1/clusters/example-cluster:generateToken",
+			providerConfig: &providerconfigv1.ProviderConfig{
+				Spec: providerconfigv1.ProviderConfigSpec{
+					AuthConfig: &providerconfigv1.AuthConfig{
+						TokenURL: "https://gkeauth.googleapis.com/v1/projects/12345/locations/us-central1/clusters/example-cluster/tenantProjects/67890:generateTenantProjectToken",
+					},
+				},
+			},
+			wantTokenURL: "https://gkeauth.googleapis.com/v1/projects/12345/locations/us-central1/clusters/example-cluster/tenantProjects/67890:generateTenantProjectToken",
+		},
+		{
+			name:     "valid AuthConfig tokenURL with empty existingTokenURL on trusted gkeauth host succeeds",
+			tokenURL: "",
+			providerConfig: &providerconfigv1.ProviderConfig{
+				Spec: providerconfigv1.ProviderConfigSpec{
+					AuthConfig: &providerconfigv1.AuthConfig{
+						TokenURL: "https://gkeauth.googleapis.com/v1/projects/67890/locations/us-central1/tenants/example-tenant:generateTenantToken",
+					},
+				},
+			},
+			wantTokenURL: "https://gkeauth.googleapis.com/v1/projects/67890/locations/us-central1/tenants/example-tenant:generateTenantToken",
+		},
+		{
+			name:     "rejects untrusted host with empty existingTokenURL",
+			tokenURL: "",
+			providerConfig: &providerconfigv1.ProviderConfig{
+				Spec: providerconfigv1.ProviderConfigSpec{
+					AuthConfig: &providerconfigv1.AuthConfig{
+						TokenURL: "https://untrusted.example.com/v1/projects/67890/locations/us-central1/tenants/example-tenant:generateTenantToken",
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name:     "rejects untrusted host matching non-HTTPS existingTokenURL",
+			tokenURL: "http://untrusted.example.com/v1/projects/12345/locations/us-central1/clusters/example-cluster:generateToken",
+			providerConfig: &providerconfigv1.ProviderConfig{
+				Spec: providerconfigv1.ProviderConfigSpec{
+					AuthConfig: &providerconfigv1.AuthConfig{
+						TokenURL: "https://untrusted.example.com/v1/projects/67890/locations/us-central1/tenants/example-tenant:generateTenantToken",
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name:     "rejects untrusted host matching existingTokenURL with explicit port",
+			tokenURL: "https://untrusted.example.com:8443/v1/projects/12345/locations/us-central1/clusters/example-cluster:generateToken",
+			providerConfig: &providerconfigv1.ProviderConfig{
+				Spec: providerconfigv1.ProviderConfigSpec{
+					AuthConfig: &providerconfigv1.AuthConfig{
+						TokenURL: "https://untrusted.example.com/v1/projects/67890/locations/us-central1/tenants/example-tenant:generateTenantToken",
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name:     "rejects non-HTTPS AuthConfig tokenURL",
+			tokenURL: "https://gkeauth.googleapis.com/v1/projects/12345/locations/us-central1/clusters/example-cluster:generateToken",
+			providerConfig: &providerconfigv1.ProviderConfig{
+				Spec: providerconfigv1.ProviderConfigSpec{
+					AuthConfig: &providerconfigv1.AuthConfig{
+						TokenURL: "http://gkeauth.googleapis.com/v1/projects/67890/locations/us-central1/tenants/example-tenant:generateTenantToken",
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name:     "rejects untrusted host in AuthConfig tokenURL",
+			tokenURL: "https://gkeauth.googleapis.com/v1/projects/12345/locations/us-central1/clusters/example-cluster:generateToken",
+			providerConfig: &providerconfigv1.ProviderConfig{
+				Spec: providerconfigv1.ProviderConfigSpec{
+					AuthConfig: &providerconfigv1.AuthConfig{
+						TokenURL: "https://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token",
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name:     "rejects port in AuthConfig tokenURL",
+			tokenURL: "https://gkeauth.googleapis.com/v1/projects/12345/locations/us-central1/clusters/example-cluster:generateToken",
+			providerConfig: &providerconfigv1.ProviderConfig{
+				Spec: providerconfigv1.ProviderConfigSpec{
+					AuthConfig: &providerconfigv1.AuthConfig{
+						TokenURL: "https://gkeauth.googleapis.com:8443/v1/projects/67890:generateTenantToken",
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name:     "rejects trailing empty port colon in AuthConfig tokenURL",
+			tokenURL: "https://gkeauth.googleapis.com/v1/projects/12345/locations/us-central1/clusters/example-cluster:generateToken",
+			providerConfig: &providerconfigv1.ProviderConfig{
+				Spec: providerconfigv1.ProviderConfigSpec{
+					AuthConfig: &providerconfigv1.AuthConfig{
+						TokenURL: "https://gkeauth.googleapis.com:/v1/projects/67890:generateTenantToken",
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name:     "rejects userinfo in AuthConfig tokenURL",
+			tokenURL: "https://gkeauth.googleapis.com/v1/projects/12345/locations/us-central1/clusters/example-cluster:generateToken",
+			providerConfig: &providerconfigv1.ProviderConfig{
+				Spec: providerconfigv1.ProviderConfigSpec{
+					AuthConfig: &providerconfigv1.AuthConfig{
+						TokenURL: "https://user@gkeauth.googleapis.com/v1/projects/67890:generateTenantToken",
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name:     "rejects query in AuthConfig tokenURL",
+			tokenURL: "https://gkeauth.googleapis.com/v1/projects/12345/locations/us-central1/clusters/example-cluster:generateToken",
+			providerConfig: &providerconfigv1.ProviderConfig{
+				Spec: providerconfigv1.ProviderConfigSpec{
+					AuthConfig: &providerconfigv1.AuthConfig{
+						TokenURL: "https://gkeauth.googleapis.com/v1/projects/67890:generateTenantToken?foo=bar",
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name:     "rejects bare trailing question mark in AuthConfig tokenURL",
+			tokenURL: "https://gkeauth.googleapis.com/v1/projects/12345/locations/us-central1/clusters/example-cluster:generateToken",
+			providerConfig: &providerconfigv1.ProviderConfig{
+				Spec: providerconfigv1.ProviderConfigSpec{
+					AuthConfig: &providerconfigv1.AuthConfig{
+						TokenURL: "https://gkeauth.googleapis.com/v1/projects/67890:generateTenantToken?",
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name:     "rejects fragment in AuthConfig tokenURL",
+			tokenURL: "https://gkeauth.googleapis.com/v1/projects/12345/locations/us-central1/clusters/example-cluster:generateToken",
+			providerConfig: &providerconfigv1.ProviderConfig{
+				Spec: providerconfigv1.ProviderConfigSpec{
+					AuthConfig: &providerconfigv1.AuthConfig{
+						TokenURL: "https://gkeauth.googleapis.com/v1/projects/67890:generateTenantToken#frag",
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name:     "rejects missing path in AuthConfig tokenURL",
+			tokenURL: "https://gkeauth.googleapis.com/v1/projects/12345/locations/us-central1/clusters/example-cluster:generateToken",
+			providerConfig: &providerconfigv1.ProviderConfig{
+				Spec: providerconfigv1.ProviderConfigSpec{
+					AuthConfig: &providerconfigv1.AuthConfig{
+						TokenURL: "https://gkeauth.googleapis.com",
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name:     "rejects path traversal in AuthConfig tokenURL",
+			tokenURL: "https://gkeauth.googleapis.com/v1/projects/12345/locations/us-central1/clusters/example-cluster:generateToken",
+			providerConfig: &providerconfigv1.ProviderConfig{
+				Spec: providerconfigv1.ProviderConfigSpec{
+					AuthConfig: &providerconfigv1.AuthConfig{
+						TokenURL: "https://gkeauth.googleapis.com/v1/projects/../clusters/67890:generateTenantToken",
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name:     "rejects multi-label DNS prefix on gkeauth host",
+			tokenURL: "https://gkeauth.googleapis.com/v1/projects/12345/locations/us-central1/clusters/example-cluster:generateToken",
+			providerConfig: &providerconfigv1.ProviderConfig{
+				Spec: providerconfigv1.ProviderConfigSpec{
+					AuthConfig: &providerconfigv1.AuthConfig{
+						TokenURL: "https://evil.com-gkeauth.googleapis.com/v1/projects/67890:generateTenantToken",
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name:     "rejects leading hyphen DNS prefix on gkeauth host",
+			tokenURL: "https://gkeauth.googleapis.com/v1/projects/12345/locations/us-central1/clusters/example-cluster:generateToken",
+			providerConfig: &providerconfigv1.ProviderConfig{
+				Spec: providerconfigv1.ProviderConfigSpec{
+					AuthConfig: &providerconfigv1.AuthConfig{
+						TokenURL: "https://-gkeauth.googleapis.com/v1/projects/67890:generateTenantToken",
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name:     "rejects untrusted host with valid action suffix in AuthConfig tokenURL",
+			tokenURL: "https://gkeauth.googleapis.com/v1/projects/12345/locations/us-central1/clusters/example-cluster:generateToken",
+			providerConfig: &providerconfigv1.ProviderConfig{
+				Spec: providerconfigv1.ProviderConfigSpec{
+					AuthConfig: &providerconfigv1.AuthConfig{
+						TokenURL: "https://attacker.example.com/v1/projects/67890/locations/us-central1/tenants/example-tenant:generateTenantToken",
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name:     "rejects disallowed gkeauth RPC signCertificate",
+			tokenURL: "https://gkeauth.googleapis.com/v1/projects/12345/locations/us-central1/clusters/example-cluster:generateToken",
+			providerConfig: &providerconfigv1.ProviderConfig{
+				Spec: providerconfigv1.ProviderConfigSpec{
+					AuthConfig: &providerconfigv1.AuthConfig{
+						TokenURL: "https://gkeauth.googleapis.com/v1/projects/67890/locations/us-central1/clusters/example-cluster:signCertificate",
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name:     "rejects disallowed gkeauth RPC generateNodeToken",
+			tokenURL: "https://gkeauth.googleapis.com/v1/projects/12345/locations/us-central1/clusters/example-cluster:generateToken",
+			providerConfig: &providerconfigv1.ProviderConfig{
+				Spec: providerconfigv1.ProviderConfigSpec{
+					AuthConfig: &providerconfigv1.AuthConfig{
+						TokenURL: "https://gkeauth.googleapis.com/v1/projects/67890/locations/us-central1/clusters/example-cluster:generateNodeToken",
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name:     "rejects empty resource before action suffix in AuthConfig tokenURL",
+			tokenURL: "https://gkeauth.googleapis.com/v1/projects/12345/locations/us-central1/clusters/example-cluster:generateToken",
+			providerConfig: &providerconfigv1.ProviderConfig{
+				Spec: providerconfigv1.ProviderConfigSpec{
+					AuthConfig: &providerconfigv1.AuthConfig{
+						TokenURL: "https://gkeauth.googleapis.com/:generateToken",
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name:     "rejects double slash path in AuthConfig tokenURL",
+			tokenURL: "https://gkeauth.googleapis.com/v1/projects/12345/locations/us-central1/clusters/example-cluster:generateToken",
+			providerConfig: &providerconfigv1.ProviderConfig{
+				Spec: providerconfigv1.ProviderConfigSpec{
+					AuthConfig: &providerconfigv1.AuthConfig{
+						TokenURL: "https://gkeauth.googleapis.com/v1//projects/67890/locations/us-central1/tenants/example-tenant:generateTenantToken",
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name:     "rejects percent-encoded path in AuthConfig tokenURL",
+			tokenURL: "https://gkeauth.googleapis.com/v1/projects/12345/locations/us-central1/clusters/example-cluster:generateToken",
+			providerConfig: &providerconfigv1.ProviderConfig{
+				Spec: providerconfigv1.ProviderConfigSpec{
+					AuthConfig: &providerconfigv1.AuthConfig{
+						TokenURL: "https://gkeauth.googleapis.com/v1/projects/67890/locations/us-central1/tenants/example%2ftenant:generateTenantToken",
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name:     "rejects bare trailing hash in AuthConfig tokenURL",
+			tokenURL: "https://gkeauth.googleapis.com/v1/projects/12345/locations/us-central1/clusters/example-cluster:generateToken",
+			providerConfig: &providerconfigv1.ProviderConfig{
+				Spec: providerconfigv1.ProviderConfigSpec{
+					AuthConfig: &providerconfigv1.AuthConfig{
+						TokenURL: "https://gkeauth.googleapis.com/v1/projects/67890/locations/us-central1/tenants/example-tenant:generateTenantToken#",
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name:     "rejects trailing whitespace in AuthConfig tokenURL",
+			tokenURL: "https://gkeauth.googleapis.com/v1/projects/12345/locations/us-central1/clusters/example-cluster:generateToken",
+			providerConfig: &providerconfigv1.ProviderConfig{
+				Spec: providerconfigv1.ProviderConfigSpec{
+					AuthConfig: &providerconfigv1.AuthConfig{
+						TokenURL: "https://gkeauth.googleapis.com/v1/projects/67890/locations/us-central1/tenants/example-tenant:generateTenantToken ",
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name:     "rejects overlong DNS label prefix on gkeauth host",
+			tokenURL: "https://gkeauth.googleapis.com/v1/projects/12345/locations/us-central1/clusters/example-cluster:generateToken",
+			providerConfig: &providerconfigv1.ProviderConfig{
+				Spec: providerconfigv1.ProviderConfigSpec{
+					AuthConfig: &providerconfigv1.AuthConfig{
+						TokenURL: "https://" + strings.Repeat("a", 64) + "-gkeauth.googleapis.com/v1/projects/67890:generateTenantToken",
+					},
+				},
+			},
+			wantErr: true,
 		},
 	}
 
