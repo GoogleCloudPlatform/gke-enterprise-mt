@@ -3,8 +3,11 @@ package gce
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
+	"path"
 	"strconv"
 	"strings"
+	"unicode"
 
 	providerconfigv1 "github.com/GoogleCloudPlatform/gke-enterprise-mt/pkg/apis/providerconfig/v1"
 )
@@ -24,6 +27,9 @@ func TokenURLForProviderConfig(existingTokenURL string, providerConfig *provider
 
 	// Prioritize the new AuthConfig field as the source of truth.
 	if providerConfig.Spec.AuthConfig != nil && providerConfig.Spec.AuthConfig.TokenURL != "" {
+		if err := validateAuthConfigTokenURL(existingTokenURL, providerConfig.Spec.AuthConfig.TokenURL); err != nil {
+			return "", err
+		}
 		return providerConfig.Spec.AuthConfig.TokenURL, nil
 	}
 
@@ -140,4 +146,76 @@ func extractLocationFromTokenURL(tokenURL string) string {
 		}
 	}
 	return ""
+}
+
+var allowedTokenActionSuffixes = []string{
+	":generateToken",
+	":generateTenantToken",
+	":generateTenantProjectToken",
+}
+
+func validateAuthConfigTokenURL(existingTokenURL, authTokenURL string) error {
+	if strings.Contains(authTokenURL, "#") || strings.Contains(authTokenURL, "%") || strings.IndexFunc(authTokenURL, unicode.IsSpace) != -1 {
+		return fmt.Errorf("invalid AuthConfig tokenURL %q: contains disallowed fragment, escape, or whitespace", authTokenURL)
+	}
+	u, err := url.Parse(authTokenURL)
+	if err != nil {
+		return fmt.Errorf("invalid AuthConfig tokenURL %q: %w", authTokenURL, err)
+	}
+	if u.Scheme != "https" {
+		return fmt.Errorf("invalid AuthConfig tokenURL %q: scheme must be https", authTokenURL)
+	}
+	if u.Host == "" || u.Host != u.Hostname() || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return fmt.Errorf("invalid AuthConfig tokenURL %q: must specify host only without port, userinfo, query, or fragment", authTokenURL)
+	}
+	if !strings.HasPrefix(u.Path, "/") || u.RawPath != "" || u.EscapedPath() != u.Path || path.Clean(u.Path) != u.Path || !hasAllowedTokenActionSuffix(u.Path) {
+		return fmt.Errorf("invalid AuthConfig tokenURL %q: invalid path or action", authTokenURL)
+	}
+
+	host := strings.ToLower(u.Hostname())
+	if existingTokenURL != "" {
+		if baseURL, err := url.Parse(existingTokenURL); err == nil && baseURL.Scheme == "https" && baseURL.Host == baseURL.Hostname() {
+			if strings.EqualFold(host, baseURL.Hostname()) {
+				return nil
+			}
+		}
+	}
+	if isAllowedGKEAuthHost(host) {
+		return nil
+	}
+	return fmt.Errorf("invalid AuthConfig tokenURL %q: untrusted host %q", authTokenURL, u.Host)
+}
+
+func hasAllowedTokenActionSuffix(urlPath string) bool {
+	for _, suffix := range allowedTokenActionSuffixes {
+		if prefix, ok := strings.CutSuffix(urlPath, suffix); ok {
+			return prefix != "" && !strings.HasSuffix(prefix, "/")
+		}
+	}
+	return false
+}
+
+func isAllowedGKEAuthHost(host string) bool {
+	if host == "gkeauth.googleapis.com" {
+		return true
+	}
+	for _, suffix := range []string{"-gkeauth.googleapis.com", "-gkeauth.sandbox.googleapis.com"} {
+		if prefix, ok := strings.CutSuffix(host, suffix); ok && isValidDNSLabel(prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isValidDNSLabel(s string) bool {
+	if len(s) == 0 || len(s) > 63 || s[0] == '-' || s[len(s)-1] == '-' {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+			return false
+		}
+	}
+	return true
 }
