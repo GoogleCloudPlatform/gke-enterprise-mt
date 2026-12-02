@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/prometheus/client_golang/prometheus"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -17,6 +18,7 @@ import (
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/dynamic/fake"
 	k8stesting "k8s.io/client-go/testing"
+	"github.com/GoogleCloudPlatform/gke-enterprise-mt/pkg/mtmetrics"
 )
 
 func createProviderConfigInClient(ctx context.Context, client dynamic.Interface, pc *unstructured.Unstructured) error {
@@ -1295,5 +1297,144 @@ func TestManagerStartSkipsWhenDeletionStartsDuringConflictRetry(t *testing.T) {
 	}
 	if diff := cmp.Diff([]string{"other-controller-1"}, storedPC.GetFinalizers()); diff != "" {
 		t.Errorf("stored finalizers mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func createTestTenantProviderConfig(t *testing.T, client dynamic.Interface, pcName, tenantUID string) *unstructured.Unstructured {
+	t.Helper()
+	t.Cleanup(func() { mtmetrics.CleanupTenant(tenantUID) })
+	pc := createTestProviderConfig(pcName)
+	if err := unstructured.SetNestedField(pc.Object, tenantUID, "spec", "principalInfo", "id"); err != nil {
+		t.Fatalf("SetNestedField(tenantUID) failed: %v", err)
+	}
+	if err := createProviderConfigInClient(t.Context(), client, pc); err != nil {
+		t.Fatalf("createProviderConfigInClient(%q) failed: %v", pcName, err)
+	}
+	return pc
+}
+
+func findProviderConfigControllerRunningMetric(t *testing.T, tenantUID, controllerName string) (float64, bool) {
+	t.Helper()
+	mg, ok := mtmetrics.DefaultMultiGatherer.(*mtmetrics.MultiGatherer)
+	if !ok {
+		t.Fatalf("DefaultMultiGatherer is %T, want *mtmetrics.MultiGatherer", mtmetrics.DefaultMultiGatherer)
+	}
+	mfs, err := mg.Gather()
+	if err != nil {
+		t.Fatalf("DefaultMultiGatherer.Gather() failed: %v", err)
+	}
+	for _, mf := range mfs {
+		if mf.GetName() != providerConfigControllerRunningMetricName {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			var matchedTenant, matchedController bool
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "tenant_uid" && l.GetValue() == tenantUID {
+					matchedTenant = true
+				}
+				if l.GetName() == "controller" && l.GetValue() == controllerName {
+					matchedController = true
+				}
+			}
+			if matchedTenant && matchedController {
+				return m.GetGauge().GetValue(), true
+			}
+		}
+	}
+	return 0, false
+}
+
+func TestManagerProviderConfigControllerRunningMetric(t *testing.T) {
+	ctx := t.Context()
+	dynamicClient := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), nil)
+	mockStarter := newMockControllerStarter()
+
+	const (
+		finalizerName = "multiproject.networking.gke.io/neg-cleanup"
+		pcName        = "test-pc-lifecycle-metric"
+		tenantUID     = "tenant-uid-lifecycle-metric"
+	)
+	pc := createTestTenantProviderConfig(t, dynamicClient, pcName, tenantUID)
+	manager := newManager(dynamicClient, finalizerName, mockStarter)
+
+	// 1. Simulate startup failure -> gauge should be 0 with controller="neg".
+	mockStarter.shouldFailStart = true
+	if err := manager.StartControllersForProviderConfig(ctx, pc); err == nil {
+		t.Fatalf("StartControllersForProviderConfig(%q) = nil, want error", pcName)
+	}
+	if val, found := findProviderConfigControllerRunningMetric(t, tenantUID, "neg"); !found || val != 0 {
+		t.Fatalf("findProviderConfigControllerRunningMetric(%q, \"neg\") = (%v, %v), want (0, true)", tenantUID, val, found)
+	}
+
+	// 2. Retry and succeed -> gauge should transition to 1.
+	mockStarter.shouldFailStart = false
+	if err := manager.StartControllersForProviderConfig(ctx, pc); err != nil {
+		t.Fatalf("StartControllersForProviderConfig(%q) retry failed: %v", pcName, err)
+	}
+	if val, found := findProviderConfigControllerRunningMetric(t, tenantUID, "neg"); !found || val != 1 {
+		t.Fatalf("findProviderConfigControllerRunningMetric(%q, \"neg\") = (%v, %v), want (1, true)", tenantUID, val, found)
+	}
+
+	// 3. ForceCleanupTenant -> metric should be unregistered.
+	manager.ForceCleanupTenant(pcName)
+	if val, found := findProviderConfigControllerRunningMetric(t, tenantUID, "neg"); found {
+		t.Errorf("findProviderConfigControllerRunningMetric(%q, \"neg\") after ForceCleanupTenant = (%v, true), want (_, false)", tenantUID, val)
+	}
+}
+
+func TestManagerWithExplicitControllerNameAndSharedFactory(t *testing.T) {
+	ctx := t.Context()
+	dynamicClient := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), nil)
+	mockStarter := newMockControllerStarter()
+
+	const (
+		finalizerName  = "multiproject.networking.gke.io/custom-finalizer"
+		controllerName = "ccm"
+		pcName         = "test-pc-explicit-controller"
+		tenantUID      = "tenant-uid-explicit-controller"
+	)
+	pc := createTestTenantProviderConfig(t, dynamicClient, pcName, tenantUID)
+	manager := newManagerWithControllerName(dynamicClient, finalizerName, controllerName, mockStarter)
+
+	// Simulate child controller also using GetOrCreateFactory(tenantUID) and calling Cleanup() on error.
+	mockStarter.shouldFailStart = true
+	childFactory := mtmetrics.GetOrCreateFactory(tenantUID)
+	childFactory.Cleanup()
+	if err := manager.StartControllersForProviderConfig(ctx, pc); err == nil {
+		t.Fatalf("StartControllersForProviderConfig(%q) = nil, want error", pcName)
+	}
+	failedStartFactory := mtmetrics.GetOrCreateFactory(tenantUID)
+	if failedStartFactory == childFactory {
+		t.Errorf("GetOrCreateFactory(%q) after childFactory.Cleanup() = %p (closed), want new factory", tenantUID, failedStartFactory)
+	}
+	if val, found := findProviderConfigControllerRunningMetric(t, tenantUID, controllerName); !found || val != 0 {
+		t.Fatalf("findProviderConfigControllerRunningMetric(%q, %q) = (%v, %v), want (0, true)", tenantUID, controllerName, val, found)
+	}
+
+	// Retry succeeds while sharing the same cached factory in tenantFactories[tenantUID].
+	mockStarter.shouldFailStart = false
+	retryFactory := mtmetrics.GetOrCreateFactory(tenantUID)
+	if retryFactory != failedStartFactory {
+		t.Errorf("GetOrCreateFactory(%q) on retry = %p, want %p", tenantUID, retryFactory, failedStartFactory)
+	}
+	childCounter, err := retryFactory.NewCounterVec(prometheus.CounterOpts{
+		Name: "test_child_controller_events_total",
+		Help: "Test child controller counter sharing the tenant factory.",
+	}, []string{"event"})
+	if err != nil {
+		t.Fatalf("retryFactory.NewCounterVec() failed: %v", err)
+	}
+	childCounter.WithLabelValues("started").Inc()
+	if err := manager.StartControllersForProviderConfig(ctx, pc); err != nil {
+		t.Fatalf("StartControllersForProviderConfig(%q) retry failed: %v", pcName, err)
+	}
+	if val, found := findProviderConfigControllerRunningMetric(t, tenantUID, controllerName); !found || val != 1 {
+		t.Fatalf("findProviderConfigControllerRunningMetric(%q, %q) = (%v, %v), want (1, true)", tenantUID, controllerName, val, found)
+	}
+
+	manager.ForceCleanupTenant(pcName)
+	if val, found := findProviderConfigControllerRunningMetric(t, tenantUID, controllerName); found {
+		t.Errorf("findProviderConfigControllerRunningMetric(%q, %q) after ForceCleanupTenant = (%v, true), want (_, false)", tenantUID, controllerName, val)
 	}
 }
