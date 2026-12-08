@@ -206,6 +206,21 @@ func (m *manager) StartControllersForProviderConfig(ctx context.Context, pc *uns
 
 	cs, existed := m.controllers.GetOrCreate(pcKey)
 	if cs.stopCh != nil {
+		if !slices.Contains(pc.GetFinalizers(), m.finalizerName) {
+			updatedPC, added, err := m.ensureFinalizer(ctx, pc.GetName())
+			if err != nil {
+				m.setControllerRunningMetric(tenantUID, 0)
+				return fmt.Errorf("failed to ensure finalizer %s for provider config %s: %w", m.finalizerName, pcKey, err)
+			}
+			if !updatedPC.GetDeletionTimestamp().IsZero() {
+				klog.Info("ProviderConfig started terminating; skipping finalizer restore")
+				return nil
+			}
+			if added {
+				klog.Infof("Re-added missing finalizer %s for running provider config %s", m.finalizerName, pcKey)
+			}
+		}
+		m.setControllerRunningMetric(tenantUID, 1)
 		klog.Info("Controllers for provider config already exist, skipping start")
 		return nil
 	}
