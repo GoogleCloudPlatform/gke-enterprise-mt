@@ -1438,3 +1438,164 @@ func TestManagerWithExplicitControllerNameAndSharedFactory(t *testing.T) {
 		t.Errorf("findProviderConfigControllerRunningMetric(%q, %q) after ForceCleanupTenant = (%v, true), want (_, false)", tenantUID, controllerName, val)
 	}
 }
+
+func TestManagerStartReAddsMissingFinalizerWhenAlreadyRunning(t *testing.T) {
+	ctx := t.Context()
+	fakeClient := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), nil)
+	mockStarter := newMockControllerStarter()
+
+	const (
+		finalizerName  = "multiproject.networking.gke.io/clouddns-cleanup"
+		otherFinalizer = "multiproject.networking.gke.io/neg-cleanup"
+		pcName         = "test-pc-restore-finalizer"
+		tenantUID      = "tenant-uid-restore-finalizer"
+	)
+	pc := createTestTenantProviderConfig(t, fakeClient, pcName, tenantUID)
+	manager := newManager(fakeClient, finalizerName, mockStarter)
+	defer manager.ForceCleanupTenant(pcName)
+
+	if err := manager.StartControllersForProviderConfig(ctx, pc); err != nil {
+		t.Fatalf("initial StartControllersForProviderConfig(%q) failed: %v", pcName, err)
+	}
+
+	// Simulate another writer replacing metadata.finalizers while the controller is running.
+	strippedPC, err := providerConfigFromClient(ctx, fakeClient, pcName)
+	if err != nil {
+		t.Fatalf("providerConfigFromClient(%q) failed: %v", pcName, err)
+	}
+	strippedPC = strippedPC.DeepCopy()
+	strippedPC.SetFinalizers([]string{otherFinalizer})
+	if _, err := fakeClient.Resource(providerConfigGVR).Update(ctx, strippedPC, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("Update(%q) failed: %v", pcName, err)
+	}
+
+	if err := manager.StartControllersForProviderConfig(ctx, strippedPC); err != nil {
+		t.Fatalf("second StartControllersForProviderConfig(%q) failed: %v", pcName, err)
+	}
+	if got := mockStarter.getStartCallCount(); got != 1 {
+		t.Errorf("mockStarter.getStartCallCount() = %d, want 1", got)
+	}
+	storedPC, err := providerConfigFromClient(ctx, fakeClient, pcName)
+	if err != nil {
+		t.Fatalf("providerConfigFromClient(%q) failed: %v", pcName, err)
+	}
+	if diff := cmp.Diff([]string{otherFinalizer, finalizerName}, storedPC.GetFinalizers()); diff != "" {
+		t.Errorf("stored finalizers mismatch (-want +got):\n%s", diff)
+	}
+	if val, found := findProviderConfigControllerRunningMetric(t, tenantUID, "clouddns"); !found || val != 1 {
+		t.Errorf("findProviderConfigControllerRunningMetric(%q, \"clouddns\") = (%v, %v), want (1, true)", tenantUID, val, found)
+	}
+}
+
+func TestManagerStartSkipsRestoringFinalizerWhenTerminatingOnServer(t *testing.T) {
+	ctx := t.Context()
+	fakeClient := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), nil)
+	mockStarter := newMockControllerStarter()
+
+	const (
+		finalizerName  = "test-finalizer"
+		otherFinalizer = "other-controller-1"
+		pcName         = "test-pc-restore-terminating"
+	)
+	pc := createTestProviderConfig(pcName)
+	if err := createProviderConfigInClient(ctx, fakeClient, pc); err != nil {
+		t.Fatalf("createProviderConfigInClient(%q) failed: %v", pcName, err)
+	}
+	manager := newManager(fakeClient, finalizerName, mockStarter)
+
+	if err := manager.StartControllersForProviderConfig(ctx, pc); err != nil {
+		t.Fatalf("initial StartControllersForProviderConfig(%q) failed: %v", pcName, err)
+	}
+
+	serverPC, err := providerConfigFromClient(ctx, fakeClient, pcName)
+	if err != nil {
+		t.Fatalf("providerConfigFromClient(%q) failed: %v", pcName, err)
+	}
+	serverPC = serverPC.DeepCopy()
+	serverPC.SetFinalizers([]string{otherFinalizer})
+	now := metav1.Now()
+	serverPC.SetDeletionTimestamp(&now)
+	if _, err := fakeClient.Resource(providerConfigGVR).Update(ctx, serverPC, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("Update(%q) failed: %v", pcName, err)
+	}
+
+	var updateCalls int
+	fakeClient.PrependReactor("update", "providerconfigs", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		updateCalls++
+		return false, nil, nil
+	})
+
+	staleCachedPC := createTestProviderConfig(pcName)
+	staleCachedPC.SetFinalizers([]string{otherFinalizer})
+	if err := manager.StartControllersForProviderConfig(ctx, staleCachedPC); err != nil {
+		t.Fatalf("second StartControllersForProviderConfig(%q) = %v, want nil", pcName, err)
+	}
+	if updateCalls != 0 {
+		t.Errorf("updateCalls = %d, want 0", updateCalls)
+	}
+	if got := mockStarter.getStartCallCount(); got != 1 {
+		t.Errorf("mockStarter.getStartCallCount() = %d, want 1", got)
+	}
+	storedPC, err := providerConfigFromClient(ctx, fakeClient, pcName)
+	if err != nil {
+		t.Fatalf("providerConfigFromClient(%q) failed: %v", pcName, err)
+	}
+	if diff := cmp.Diff([]string{otherFinalizer}, storedPC.GetFinalizers()); diff != "" {
+		t.Errorf("stored finalizers mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestManagerStartRecoversMetricAfterFinalizerRestoreFailure(t *testing.T) {
+	ctx := t.Context()
+	fakeClient := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), nil)
+	mockStarter := newMockControllerStarter()
+
+	const (
+		finalizerName = "multiproject.networking.gke.io/clouddns-cleanup"
+		pcName        = "test-pc-restore-metric"
+		tenantUID     = "tenant-uid-restore-metric"
+	)
+	pc := createTestTenantProviderConfig(t, fakeClient, pcName, tenantUID)
+	manager := newManager(fakeClient, finalizerName, mockStarter)
+	defer manager.ForceCleanupTenant(pcName)
+
+	if err := manager.StartControllersForProviderConfig(ctx, pc); err != nil {
+		t.Fatalf("initial StartControllersForProviderConfig(%q) failed: %v", pcName, err)
+	}
+
+	strippedPC, err := providerConfigFromClient(ctx, fakeClient, pcName)
+	if err != nil {
+		t.Fatalf("providerConfigFromClient(%q) failed: %v", pcName, err)
+	}
+	strippedPC = strippedPC.DeepCopy()
+	strippedPC.SetFinalizers(nil)
+	if _, err := fakeClient.Resource(providerConfigGVR).Update(ctx, strippedPC, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("Update(%q) failed: %v", pcName, err)
+	}
+
+	failUpdate := true
+	fakeClient.PrependReactor("update", "providerconfigs", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if failUpdate {
+			return true, nil, apierrors.NewInternalError(fmt.Errorf("transient apiserver failure"))
+		}
+		return false, nil, nil
+	})
+
+	if err := manager.StartControllersForProviderConfig(ctx, strippedPC); err == nil {
+		t.Fatalf("StartControllersForProviderConfig(%q) = nil, want error", pcName)
+	}
+	if val, found := findProviderConfigControllerRunningMetric(t, tenantUID, "clouddns"); !found || val != 0 {
+		t.Fatalf("findProviderConfigControllerRunningMetric(%q, \"clouddns\") = (%v, %v), want (0, true)", tenantUID, val, found)
+	}
+
+	failUpdate = false
+	if err := manager.StartControllersForProviderConfig(ctx, strippedPC); err != nil {
+		t.Fatalf("retry StartControllersForProviderConfig(%q) failed: %v", pcName, err)
+	}
+	if val, found := findProviderConfigControllerRunningMetric(t, tenantUID, "clouddns"); !found || val != 1 {
+		t.Errorf("findProviderConfigControllerRunningMetric(%q, \"clouddns\") = (%v, %v), want (1, true)", tenantUID, val, found)
+	}
+	if got := mockStarter.getStartCallCount(); got != 1 {
+		t.Errorf("mockStarter.getStartCallCount() = %d, want 1", got)
+	}
+}
