@@ -20,8 +20,8 @@ package fake
 
 import (
 	clientset "github.com/GoogleCloudPlatform/gke-enterprise-mt/pkg/tenant/client/clientset/versioned"
-	tenancyv1_kubernetes_apis "github.com/GoogleCloudPlatform/gke-enterprise-mt/pkg/tenant/client/clientset/versioned/typed/tenant/v1_kubernetes_apis"
-	faketenancyv1_kubernetes_apis "github.com/GoogleCloudPlatform/gke-enterprise-mt/pkg/tenant/client/clientset/versioned/typed/tenant/v1_kubernetes_apis/fake"
+	tenancyv1 "github.com/GoogleCloudPlatform/gke-enterprise-mt/pkg/tenant/client/clientset/versioned/typed/tenant/v1"
+	faketenancyv1 "github.com/GoogleCloudPlatform/gke-enterprise-mt/pkg/tenant/client/clientset/versioned/typed/tenant/v1/fake"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/discovery"
@@ -79,7 +79,7 @@ var (
 	_ testing.FakeClient  = &Clientset{}
 )
 
-// TenancyV1_kubernetes_apis retrieves the TenancyV1_kubernetes_apisClient
-func (c *Clientset) TenancyV1_kubernetes_apis() tenancyv1_kubernetes_apis.TenancyV1_kubernetes_apisInterface {
-	return &faketenancyv1_kubernetes_apis.FakeTenancyV1_kubernetes_apis{Fake: &c.Fake}
+// TenancyV1 retrieves the TenancyV1Client
+func (c *Clientset) TenancyV1() tenancyv1.TenancyV1Interface {
+	return &faketenancyv1.FakeTenancyV1{Fake: &c.Fake}
 }

@@ -19,7 +19,7 @@ limitations under the License.
 package fake
 
 import (
-	tenancyv1_kubernetes_apis "github.com/GoogleCloudPlatform/gke-enterprise-mt/pkg/apis/tenant/v1_kubernetes_apis"
+	tenancyv1 "github.com/GoogleCloudPlatform/gke-enterprise-mt/pkg/apis/tenant/v1"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	runtime "k8s.io/apimachinery/pkg/runtime"
 	schema "k8s.io/apimachinery/pkg/runtime/schema"
@@ -31,7 +31,7 @@ var scheme = runtime.NewScheme()
 var codecs = serializer.NewCodecFactory(scheme)
 
 var localSchemeBuilder = runtime.SchemeBuilder{
-	tenancyv1_kubernetes_apis.AddToScheme,
+	tenancyv1.AddToScheme,
 }
 
 // AddToScheme adds all types of this clientset into the given scheme. This allows composition

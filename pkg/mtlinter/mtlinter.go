@@ -64,19 +64,48 @@ func NewAnalyzer() *analysis.Analyzer {
 
 		inspect := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 
+		commentInfoByFile := make(map[*token.File]fileCommentInfo, len(pass.Files))
+		for _, file := range pass.Files {
+			if isTestFile(pass.Fset, file.Pos()) {
+				continue
+			}
+			if tf := pass.Fset.File(file.Pos()); tf != nil {
+				commentInfoByFile[tf] = collectFileCommentInfo(pass.Fset, file, pass.Report)
+			}
+		}
+
 		// 0. Check for forbidden imports (promauto)
 		for _, file := range pass.Files {
-			for _, imp := range file.Imports {
-				path, err := strconv.Unquote(imp.Path.Value)
-				if err != nil {
+			if isTestFile(pass.Fset, file.Pos()) {
+				continue
+			}
+			info := commentInfoByFile[pass.Fset.File(file.Pos())]
+			for _, decl := range file.Decls {
+				genDecl, ok := decl.(*ast.GenDecl)
+				if !ok || genDecl.Tok != token.IMPORT {
 					continue
 				}
-				for _, forbidden := range promautoImports {
-					if path == forbidden {
-						pass.Report(analysis.Diagnostic{
-							Pos:     imp.Pos(),
-							Message: "import of promauto is forbidden in MT mode; it registers metrics globally",
-						})
+				genDeclIgnored := !genDecl.Lparen.IsValid() && hasIgnoreComment(genDecl.Doc)
+				for _, spec := range genDecl.Specs {
+					imp, ok := spec.(*ast.ImportSpec)
+					if !ok {
+						continue
+					}
+					impLine := pass.Fset.Position(imp.Pos()).Line
+					if genDeclIgnored || hasIgnoreComment(imp.Doc) || info.sameLineValidIgnore[impLine] {
+						continue
+					}
+					path, err := strconv.Unquote(imp.Path.Value)
+					if err != nil {
+						continue
+					}
+					for _, forbidden := range promautoImports {
+						if path == forbidden {
+							pass.Report(analysis.Diagnostic{
+								Pos:     imp.Pos(),
+								Message: "import of promauto is forbidden in MT mode; it registers metrics globally",
+							})
+						}
 					}
 				}
 			}
@@ -84,10 +113,28 @@ func NewAnalyzer() *analysis.Analyzer {
 
 		// 1. Check for package-level variables
 		for _, file := range pass.Files {
+			if isTestFile(pass.Fset, file.Pos()) {
+				continue
+			}
+			info := commentInfoByFile[pass.Fset.File(file.Pos())]
 			for _, decl := range file.Decls {
 				genDecl, ok := decl.(*ast.GenDecl)
 				if !ok || genDecl.Tok != token.VAR {
 					continue
+				}
+				if !genDecl.Lparen.IsValid() {
+					if hasIgnoreComment(genDecl.Doc) {
+						continue
+					}
+				} else if genDecl.Doc != nil {
+					for _, c := range genDecl.Doc.List {
+						if isDirective, hasReason := parseIgnoreComment(c); isDirective && hasReason {
+							pass.Report(analysis.Diagnostic{
+								Pos:     c.Pos(),
+								Message: "mtlint:ignore on a var block is not supported; annotate each variable individually",
+							})
+						}
+					}
 				}
 
 				for _, spec := range genDecl.Specs {
@@ -95,8 +142,15 @@ func NewAnalyzer() *analysis.Analyzer {
 					if !ok {
 						continue
 					}
+					if hasIgnoreComment(valueSpec.Doc) {
+						continue
+					}
 
 					for _, name := range valueSpec.Names {
+						nameLine := pass.Fset.Position(name.Pos()).Line
+						if info.sameLineValidIgnore[nameLine] {
+							continue
+						}
 						obj := pass.TypesInfo.Defs[name]
 						if obj == nil {
 							continue
@@ -113,49 +167,56 @@ func NewAnalyzer() *analysis.Analyzer {
 			}
 		}
 
-		// 2. Check for forbidden calls (prometheus.Register, prometheus.MustRegister)
+		// 2. Check for forbidden calls (prometheus.Register, prometheus.DefaultRegisterer.Register)
 		nodeTypes := []ast.Node{
 			(*ast.CallExpr)(nil),
 		}
 		inspect.Preorder(nodeTypes, func(n ast.Node) {
+			if isTestFile(pass.Fset, n.Pos()) {
+				return
+			}
 			call := n.(*ast.CallExpr)
+			info := commentInfoByFile[pass.Fset.File(call.Pos())]
+			callLine := pass.Fset.Position(call.Pos()).Line
+			if info.sameLineValidIgnore[callLine] || hasPrecedingCallIgnore(info, callLine) {
+				return
+			}
 			fun, ok := call.Fun.(*ast.SelectorExpr)
 			if !ok {
 				return
 			}
 
-			ident, ok := fun.X.(*ast.Ident)
-			if !ok {
-				return
-			}
+			isViolation := false
+			msg := ""
 
-			obj := pass.TypesInfo.Uses[ident]
-			if obj == nil {
-				return
-			}
-
-			pkgName, ok := obj.(*types.PkgName)
-			if !ok {
-				return
-			}
-
-			isPromPkg := false
-			for _, imp := range prometheusImports {
-				if pkgName.Imported().Path() == imp {
-					isPromPkg = true
-					break
+			// Case A: prom.Register(...)
+			if ident, ok := fun.X.(*ast.Ident); ok {
+				if isPrometheusPackage(pass, ident) {
+					switch fun.Sel.Name {
+					case "Register", "MustRegister", "MustRegisterOrDie":
+						isViolation = true
+						msg = "direct call to prometheus." + fun.Sel.Name + " is forbidden; use mtmetrics factory instead"
+					}
+				}
+			} else if sel, ok := fun.X.(*ast.SelectorExpr); ok {
+				// Case B: prom.DefaultRegisterer.Register(...)
+				if sel.Sel.Name == "DefaultRegisterer" {
+					if ident, ok := sel.X.(*ast.Ident); ok {
+						if isPrometheusPackage(pass, ident) {
+							switch fun.Sel.Name {
+							case "Register", "MustRegister", "MustRegisterOrDie":
+								isViolation = true
+								msg = "registration to prometheus.DefaultRegisterer is forbidden; use mtmetrics factory instead"
+							}
+						}
+					}
 				}
 			}
 
-			if !isPromPkg {
-				return
-			}
-
-			switch fun.Sel.Name {
-			case "Register", "MustRegister", "MustRegisterOrDie":
+			if isViolation {
 				pass.Report(analysis.Diagnostic{
 					Pos:     call.Pos(),
-					Message: "direct call to prometheus." + fun.Sel.Name + " is forbidden; use mtmetrics factory instead",
+					Message: msg,
 				})
 			}
 		})
@@ -177,7 +238,162 @@ var prometheusImports = []string{
 var promautoImports = []string{
 	"github.com/prometheus/client_golang/prometheus/promauto",
 	"third_party/golang/prometheus/client/prometheus/promauto",
+	"third_party/golang/prometheus/client/prometheus/promauto/promauto",
 	"google3/third_party/golang/prometheus/client/prometheus/promauto",
+	"google3/third_party/golang/prometheus/client/prometheus/promauto/promauto",
+}
+
+const ignoreDirective = "mtlint:ignore"
+
+func isTestFile(fset *token.FileSet, pos token.Pos) bool {
+	if fset == nil {
+		return false
+	}
+	f := fset.File(pos)
+	return f != nil && strings.HasSuffix(f.Name(), "_test.go")
+}
+
+type fileCommentInfo struct {
+	sameLineValidIgnore   map[int]bool
+	standaloneCommentLine map[int]bool
+	standaloneValidIgnore map[int]bool
+}
+
+func parseIgnoreComment(c *ast.Comment) (isDirective bool, hasReason bool) {
+	if c == nil || !strings.HasPrefix(c.Text, "//") {
+		return false, false
+	}
+	s := strings.TrimRight(c.Text[2:], "\r")
+	s = strings.TrimLeft(s, " \t")
+	if !strings.HasPrefix(s, ignoreDirective) {
+		return false, false
+	}
+	rest := s[len(ignoreDirective):]
+	if rest != "" && rest[0] != ' ' && rest[0] != '\t' {
+		return false, false
+	}
+	return true, strings.TrimSpace(rest) != ""
+}
+
+func collectCodeLines(fset *token.FileSet, file *ast.File) map[int]bool {
+	codeLines := make(map[int]bool)
+	if fset == nil || file == nil {
+		return codeLines
+	}
+	markPos := func(p token.Pos) {
+		if p.IsValid() {
+			codeLines[fset.Position(p).Line] = true
+		}
+	}
+	ast.Inspect(file, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		switch x := n.(type) {
+		case *ast.Comment, *ast.CommentGroup:
+			return false
+		case *ast.File:
+			markPos(x.Package)
+			return true
+		case *ast.BasicLit:
+			if x.Pos().IsValid() && x.End() > x.Pos() {
+				startLine := fset.Position(x.Pos()).Line
+				endLine := fset.Position(x.End() - 1).Line
+				for line := startLine; line <= endLine; line++ {
+					codeLines[line] = true
+				}
+			}
+			return false
+		case *ast.GenDecl:
+			markPos(x.Lparen)
+			markPos(x.Rparen)
+		case *ast.CallExpr:
+			markPos(x.Lparen)
+			markPos(x.Ellipsis)
+			markPos(x.Rparen)
+		case *ast.AssignStmt:
+			markPos(x.TokPos)
+		case *ast.BinaryExpr:
+			markPos(x.OpPos)
+		case *ast.KeyValueExpr:
+			markPos(x.Colon)
+		case *ast.CaseClause:
+			markPos(x.Colon)
+		case *ast.CommClause:
+			markPos(x.Colon)
+		case *ast.TypeSpec:
+			markPos(x.Assign)
+		}
+		markPos(n.Pos())
+		if end := n.End(); end.IsValid() && end > n.Pos() {
+			markPos(end - 1)
+		}
+		return true
+	})
+	return codeLines
+}
+
+func collectFileCommentInfo(fset *token.FileSet, file *ast.File, report func(analysis.Diagnostic)) fileCommentInfo {
+	info := fileCommentInfo{
+		sameLineValidIgnore:   make(map[int]bool),
+		standaloneCommentLine: make(map[int]bool),
+		standaloneValidIgnore: make(map[int]bool),
+	}
+	if fset == nil || file == nil {
+		return info
+	}
+	codeLines := collectCodeLines(fset, file)
+	for _, cg := range file.Comments {
+		for _, c := range cg.List {
+			if !strings.HasPrefix(c.Text, "//") {
+				continue
+			}
+			line := fset.Position(c.Pos()).Line
+			standalone := !codeLines[line]
+			if standalone {
+				info.standaloneCommentLine[line] = true
+			}
+			isDirective, hasReason := parseIgnoreComment(c)
+			if !isDirective {
+				continue
+			}
+			if !hasReason {
+				if report != nil {
+					report(analysis.Diagnostic{
+						Pos:     c.Pos(),
+						Message: "mtlint:ignore requires a reason",
+					})
+				}
+				continue
+			}
+			info.sameLineValidIgnore[line] = true
+			if standalone {
+				info.standaloneValidIgnore[line] = true
+			}
+		}
+	}
+	return info
+}
+
+func hasIgnoreComment(cg *ast.CommentGroup) bool {
+	if cg == nil {
+		return false
+	}
+	for _, c := range cg.List {
+		if isDirective, hasReason := parseIgnoreComment(c); isDirective && hasReason {
+			return true
+		}
+	}
+	return false
+}
+
+func hasPrecedingCallIgnore(info fileCommentInfo, callLine int) bool {
+	for line := callLine - 1; line >= 1 && info.standaloneCommentLine[line]; line-- {
+		if info.standaloneValidIgnore[line] {
+			return true
+		}
+	}
+	return false
 }
 
 // Import paths that trigger MT checks (opt-in)
@@ -280,5 +496,22 @@ func containsPrometheusType(t types.Type, visited map[string]bool) bool {
 		return containsPrometheusType(x.Underlying(), visited)
 	}
 
+	return false
+}
+
+func isPrometheusPackage(pass *analysis.Pass, ident *ast.Ident) bool {
+	obj := pass.TypesInfo.Uses[ident]
+	if obj == nil {
+		return false
+	}
+	pkgName, ok := obj.(*types.PkgName)
+	if !ok {
+		return false
+	}
+	for _, imp := range prometheusImports {
+		if pkgName.Imported().Path() == imp {
+			return true
+		}
+	}
 	return false
 }

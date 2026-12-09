@@ -22,7 +22,7 @@ import (
 	"fmt"
 	"net/http"
 
-	cloudv1_kubernetes_apis "github.com/GoogleCloudPlatform/gke-enterprise-mt/pkg/providerconfig/client/clientset/versioned/typed/providerconfig/v1_kubernetes_apis"
+	cloudv1 "github.com/GoogleCloudPlatform/gke-enterprise-mt/pkg/providerconfig/client/clientset/versioned/typed/providerconfig/v1"
 	discovery "k8s.io/client-go/discovery"
 	rest "k8s.io/client-go/rest"
 	flowcontrol "k8s.io/client-go/util/flowcontrol"
@@ -30,18 +30,18 @@ import (
 
 type Interface interface {
 	Discovery() discovery.DiscoveryInterface
-	CloudV1_kubernetes_apis() cloudv1_kubernetes_apis.CloudV1_kubernetes_apisInterface
+	CloudV1() cloudv1.CloudV1Interface
 }
 
 // Clientset contains the clients for groups.
 type Clientset struct {
 	*discovery.DiscoveryClient
-	cloudV1_kubernetes_apis *cloudv1_kubernetes_apis.CloudV1_kubernetes_apisClient
+	cloudV1 *cloudv1.CloudV1Client
 }
 
-// CloudV1_kubernetes_apis retrieves the CloudV1_kubernetes_apisClient
-func (c *Clientset) CloudV1_kubernetes_apis() cloudv1_kubernetes_apis.CloudV1_kubernetes_apisInterface {
-	return c.cloudV1_kubernetes_apis
+// CloudV1 retrieves the CloudV1Client
+func (c *Clientset) CloudV1() cloudv1.CloudV1Interface {
+	return c.cloudV1
 }
 
 // Discovery retrieves the DiscoveryClient
@@ -88,7 +88,7 @@ func NewForConfigAndClient(c *rest.Config, httpClient *http.Client) (*Clientset,
 
 	var cs Clientset
 	var err error
-	cs.cloudV1_kubernetes_apis, err = cloudv1_kubernetes_apis.NewForConfigAndClient(&configShallowCopy, httpClient)
+	cs.cloudV1, err = cloudv1.NewForConfigAndClient(&configShallowCopy, httpClient)
 	if err != nil {
 		return nil, err
 	}
@@ -113,7 +113,7 @@ func NewForConfigOrDie(c *rest.Config) *Clientset {
 // New creates a new Clientset for the given RESTClient.
 func New(c rest.Interface) *Clientset {
 	var cs Clientset
-	cs.cloudV1_kubernetes_apis = cloudv1_kubernetes_apis.New(c)
+	cs.cloudV1 = cloudv1.New(c)
 
 	cs.DiscoveryClient = discovery.NewDiscoveryClient(c)
 	return &cs

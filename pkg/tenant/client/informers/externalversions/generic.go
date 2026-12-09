@@ -21,7 +21,7 @@ package externalversions
 import (
 	"fmt"
 
-	v1kubernetesapis "github.com/GoogleCloudPlatform/gke-enterprise-mt/pkg/apis/tenant/v1_kubernetes_apis"
+	v1 "github.com/GoogleCloudPlatform/gke-enterprise-mt/pkg/apis/tenant/v1"
 	schema "k8s.io/apimachinery/pkg/runtime/schema"
 	cache "k8s.io/client-go/tools/cache"
 )
@@ -52,9 +52,9 @@ func (f *genericInformer) Lister() cache.GenericLister {
 // TODO extend this to unknown resources with a client pool
 func (f *sharedInformerFactory) ForResource(resource schema.GroupVersionResource) (GenericInformer, error) {
 	switch resource {
-	// Group=tenancy.gke.io, Version=v1_kubernetes_apis
-	case v1kubernetesapis.SchemeGroupVersion.WithResource("tenants"):
-		return &genericInformer{resource: resource.GroupResource(), informer: f.Tenancy().V1_kubernetes_apis().Tenants().Informer()}, nil
+	// Group=tenancy.gke.io, Version=v1
+	case v1.SchemeGroupVersion.WithResource("tenants"):
+		return &genericInformer{resource: resource.GroupResource(), informer: f.Tenancy().V1().Tenants().Informer()}, nil
 
 	}
 

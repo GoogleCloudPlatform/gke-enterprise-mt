@@ -20,8 +20,8 @@ package fake
 
 import (
 	clientset "github.com/GoogleCloudPlatform/gke-enterprise-mt/pkg/providerconfig/client/clientset/versioned"
-	cloudv1_kubernetes_apis "github.com/GoogleCloudPlatform/gke-enterprise-mt/pkg/providerconfig/client/clientset/versioned/typed/providerconfig/v1_kubernetes_apis"
-	fakecloudv1_kubernetes_apis "github.com/GoogleCloudPlatform/gke-enterprise-mt/pkg/providerconfig/client/clientset/versioned/typed/providerconfig/v1_kubernetes_apis/fake"
+	cloudv1 "github.com/GoogleCloudPlatform/gke-enterprise-mt/pkg/providerconfig/client/clientset/versioned/typed/providerconfig/v1"
+	fakecloudv1 "github.com/GoogleCloudPlatform/gke-enterprise-mt/pkg/providerconfig/client/clientset/versioned/typed/providerconfig/v1/fake"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/discovery"
@@ -79,7 +79,7 @@ var (
 	_ testing.FakeClient  = &Clientset{}
 )
 
-// CloudV1_kubernetes_apis retrieves the CloudV1_kubernetes_apisClient
-func (c *Clientset) CloudV1_kubernetes_apis() cloudv1_kubernetes_apis.CloudV1_kubernetes_apisInterface {
-	return &fakecloudv1_kubernetes_apis.FakeCloudV1_kubernetes_apis{Fake: &c.Fake}
+// CloudV1 retrieves the CloudV1Client
+func (c *Clientset) CloudV1() cloudv1.CloudV1Interface {
+	return &fakecloudv1.FakeCloudV1{Fake: &c.Fake}
 }
