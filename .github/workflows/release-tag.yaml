@@ -3,41 +3,35 @@ name: Automated Release Tagging
 on:
   push:
     branches:
-      - main
-    paths:
-      - 'pkg/VERSION'
+      - 'release-1.*'
+
+permissions: {}
+
+concurrency:
+  group: release-tag-${{ github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
   release-tag:
     runs-on: ubuntu-latest
+    # sync-release-branch.yaml already runs hack/tag-release.sh when syncing main
+    # as gke-mt-bot. This workflow tags cherry-pick PR merges on release-1.* branches.
+    if: github.repository == 'GoogleCloudPlatform/gke-enterprise-mt' && github.actor != 'gke-mt-bot'
     permissions:
       contents: write
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - name: Checkout release branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           token: ${{ secrets.BOT_PAT || secrets.GITHUB_TOKEN }}
 
-      - name: Get Version
-        id: get_version
+      - name: Tag release
+        env:
+          GH_TOKEN: ${{ secrets.BOT_PAT || secrets.GITHUB_TOKEN }}
+          BRANCH_NAME: ${{ github.ref_name }}
         run: |
-          VERSION=$(cat pkg/VERSION | tr -d '[:space:]')
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-
-      - name: Check and Create Tag
-        run: |
-          TAG_NAME="v${{ steps.get_version.outputs.version }}"
-          echo "Target tag: $TAG_NAME"
-          
-          # Fetch tags to ensure we have them
-          git fetch --tags
-          
-          if git rev-parse "$TAG_NAME" >/dev/null 2>&1; then
-            echo "Tag $TAG_NAME already exists. Skipping release."
-          else
-            echo "Creating tag $TAG_NAME"
-            git config --local user.name "GKE MT Bot"
-            git config --local user.email "gke-mt-bot@google.com"
-            git tag "$TAG_NAME" -m "Release $TAG_NAME"
-            git push origin "$TAG_NAME"
-          fi
+          set -euo pipefail
+          git config --local user.name "GKE MT Bot"
+          git config --local user.email "gke-mt-bot@google.com"
+          bash hack/tag-release.sh --branch "${BRANCH_NAME}" --yes --create-release
