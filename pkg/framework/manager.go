@@ -69,13 +69,14 @@ func newManagerWithControllerName(client dynamic.Interface, finalizerName string
 	}
 }
 
-func extractTenantUID(pc *unstructured.Unstructured) string {
+// extractTenantUID returns spec.principalInfo.id, or the ProviderConfig name when
+// it is not set. The second result reports whether the name was used.
+func extractTenantUID(pc *unstructured.Unstructured) (string, bool) {
 	tenantUID, found, err := unstructured.NestedString(pc.Object, "spec", "principalInfo", "id")
 	if err != nil || !found || tenantUID == "" {
-		klog.Warningf("Could not find tenant UID in spec.principalInfo.id for ProviderConfig %s: %v. Falling back to name.", pc.GetName(), err)
-		return pc.GetName()
+		return pc.GetName(), true
 	}
-	return tenantUID
+	return tenantUID, false
 }
 
 var providerConfigGVR = schema.GroupVersionResource{
@@ -105,7 +106,7 @@ func (m *manager) getProviderConfig(ctx context.Context, name string) (*unstruct
 // object and whether this call added the finalizer. A terminating ProviderConfig
 // is returned unchanged, because the API server rejects new finalizers on it;
 // the caller must check its DeletionTimestamp.
-func (m *manager) ensureFinalizer(ctx context.Context, name string) (*unstructured.Unstructured, bool, error) {
+func (m *manager) ensureFinalizer(ctx context.Context, logger klog.Logger, name string) (*unstructured.Unstructured, bool, error) {
 	var updatedPC *unstructured.Unstructured
 	var added bool
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -122,6 +123,7 @@ func (m *manager) ensureFinalizer(ctx context.Context, name string) (*unstructur
 			return nil
 		}
 		latestPC.SetFinalizers(append(finalizers, m.finalizerName))
+		logger.V(2).Info("Adding finalizer to ProviderConfig", "finalizerKey", m.finalizerName, "providerConfig", name)
 		updated, err := m.client.Resource(providerConfigGVR).Update(ctx, latestPC, metav1.UpdateOptions{})
 		if err != nil {
 			return err
@@ -143,16 +145,19 @@ func (m *manager) ensureFinalizer(ctx context.Context, name string) (*unstructur
 // removeFinalizer removes m.finalizerName from the named ProviderConfig if present,
 // retrying on optimistic concurrency conflicts (HTTP 409) with a fresh Get so
 // concurrent controllers' finalizers are preserved. Missing objects are treated
-// as already cleaned up.
-func (m *manager) removeFinalizer(ctx context.Context, name string) error {
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+// as already cleaned up; the first result reports whether the ProviderConfig was
+// not found.
+func (m *manager) removeFinalizer(ctx context.Context, logger klog.Logger, name string) (bool, error) {
+	var notFound bool
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		notFound = false
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		latestPC, err := m.getProviderConfig(ctx, name)
 		if err != nil {
 			if apierrors.IsNotFound(err) {
-				klog.Infof("ProviderConfig %s not found; skipping removal of finalizer %s", name, m.finalizerName)
+				notFound = true
 				return nil
 			}
 			return err
@@ -163,21 +168,34 @@ func (m *manager) removeFinalizer(ctx context.Context, name string) error {
 			return nil
 		}
 		latestPC.SetFinalizers(slices.DeleteFunc(finalizers, func(f string) bool { return f == m.finalizerName }))
+		logger.V(2).Info("Deleting finalizer from ProviderConfig", "finalizerKey", m.finalizerName, "providerConfig", name)
 		_, err = m.client.Resource(providerConfigGVR).Update(ctx, latestPC, metav1.UpdateOptions{})
 		if apierrors.IsNotFound(err) {
-			klog.Infof("ProviderConfig %s not found while removing finalizer %s; skipping", name, m.finalizerName)
+			notFound = true
 			return nil
 		}
 		return err
 	})
+	return notFound, err
 }
 
 // rollbackFinalizerOnStartFailure removes the finalizer after a start failure
 // so that ProviderConfig deletion is not blocked.
-func (m *manager) rollbackFinalizerOnStartFailure(ctx context.Context, pc *unstructured.Unstructured, cause error) {
-	if err := m.removeFinalizer(ctx, pc.GetName()); err != nil {
-		klog.Errorf("failed to clean up finalizer after start failure: %v, originalError: %v", err, cause)
+func (m *manager) rollbackFinalizerOnStartFailure(ctx context.Context, logger klog.Logger, pc *unstructured.Unstructured, cause error) {
+	notFound, err := m.removeFinalizer(ctx, logger, pc.GetName())
+	if err != nil {
+		logger.Error(err, "failed to clean up finalizer after start failure", "originalError", cause)
+		return
 	}
+	if notFound {
+		logger.Info("ProviderConfig not found; skipping finalizer removal", "finalizer", m.finalizerName)
+	}
+}
+
+// providerConfigLogger returns the logger for per-ProviderConfig log lines,
+// tagged with the ProviderConfig name.
+func providerConfigLogger(pc *unstructured.Unstructured) klog.Logger {
+	return klog.Background().WithValues("providerConfigName", pc.GetName())
 }
 
 // StartControllersForProviderConfig ensures finalizers are present and starts
@@ -188,13 +206,14 @@ func (m *manager) StartControllersForProviderConfig(ctx context.Context, pc *uns
 	if pc.GroupVersionKind() != providerConfigGVK {
 		return fmt.Errorf("expected object of kind %s, but got %s", providerConfigGVK, pc.GroupVersionKind())
 	}
+	logger := providerConfigLogger(pc)
 	if !pc.GetDeletionTimestamp().IsZero() {
-		klog.InfoDepth(3, "ProviderConfig is terminating; skipping start")
+		logger.V(3).Info("ProviderConfig is terminating; skipping start")
 		return nil
 	}
 
 	pcKey := providerConfigKey(pc)
-	tenantUID := extractTenantUID(pc)
+	tenantUID, _ := extractTenantUID(pc)
 
 	m.deletingMu.Lock()
 	m.tenantUIDs[pcKey] = tenantUID
@@ -207,30 +226,30 @@ func (m *manager) StartControllersForProviderConfig(ctx context.Context, pc *uns
 	cs, existed := m.controllers.GetOrCreate(pcKey)
 	if cs.stopCh != nil {
 		if !slices.Contains(pc.GetFinalizers(), m.finalizerName) {
-			updatedPC, added, err := m.ensureFinalizer(ctx, pc.GetName())
+			updatedPC, added, err := m.ensureFinalizer(ctx, logger, pc.GetName())
 			if err != nil {
 				m.setControllerRunningMetric(tenantUID, 0)
 				return fmt.Errorf("failed to ensure finalizer %s for provider config %s: %w", m.finalizerName, pcKey, err)
 			}
 			if !updatedPC.GetDeletionTimestamp().IsZero() {
-				klog.Info("ProviderConfig started terminating; skipping finalizer restore")
+				logger.Info("ProviderConfig started terminating; skipping finalizer restore")
 				return nil
 			}
 			if added {
-				klog.Infof("Re-added missing finalizer %s for running provider config %s", m.finalizerName, pcKey)
+				logger.Info("Re-added missing finalizer for running provider config", "finalizer", m.finalizerName)
 			}
 		}
 		m.setControllerRunningMetric(tenantUID, 1)
-		klog.Info("Controllers for provider config already exist, skipping start")
+		logger.Info("Controllers for provider config already exist, skipping start")
 		return nil
 	}
 
-	klog.Info("Starting controllers for provider config")
+	logger.Info("Starting controllers for provider config")
 
 	startPC := pc
 	addedFinalizer := false
 	if !slices.Contains(pc.GetFinalizers(), m.finalizerName) {
-		updatedPC, added, err := m.ensureFinalizer(ctx, pc.GetName())
+		updatedPC, added, err := m.ensureFinalizer(ctx, logger, pc.GetName())
 		if err != nil {
 			if !existed {
 				m.controllers.Delete(pcKey)
@@ -244,7 +263,7 @@ func (m *manager) StartControllersForProviderConfig(ctx context.Context, pc *uns
 			if !existed {
 				m.controllers.Delete(pcKey)
 			}
-			klog.Info("ProviderConfig started terminating; skipping start")
+			logger.Info("ProviderConfig started terminating; skipping start")
 			return nil
 		}
 		startPC = updatedPC
@@ -260,7 +279,7 @@ func (m *manager) StartControllersForProviderConfig(ctx context.Context, pc *uns
 			m.controllers.Delete(pcKey)
 		}
 		if addedFinalizer {
-			m.rollbackFinalizerOnStartFailure(ctx, startPC, err)
+			m.rollbackFinalizerOnStartFailure(ctx, logger, startPC, err)
 		}
 		m.setControllerRunningMetric(tenantUID, 0)
 		return fmt.Errorf("failed to start controller for provider config %s: %w", pcKey, err)
@@ -269,7 +288,7 @@ func (m *manager) StartControllersForProviderConfig(ctx context.Context, pc *uns
 	cs.stopCh = controllerStopCh
 	m.setControllerRunningMetric(tenantUID, 1)
 
-	klog.Info("Started controllers for provider config")
+	logger.Info("Started controllers for provider config")
 	return nil
 }
 
@@ -282,7 +301,11 @@ func (m *manager) StopControllersForProviderConfig(ctx context.Context, pc *unst
 		return fmt.Errorf("expected object of kind %s, but got %s", providerConfigGVK, pc.GroupVersionKind())
 	}
 	pcKey := providerConfigKey(pc)
-	tenantUID := extractTenantUID(pc)
+	logger := providerConfigLogger(pc)
+	tenantUID, fellBack := extractTenantUID(pc)
+	if fellBack {
+		logger.Info("tenant UID from Spec.PrincipalInfo.ID is empty, fallback to pc.Name")
+	}
 
 	m.deletingMu.Lock()
 	m.tenantUIDs[pcKey] = tenantUID
@@ -297,7 +320,7 @@ func (m *manager) StopControllersForProviderConfig(ctx context.Context, pc *unst
 			case <-tctx.Done():
 				return
 			case <-time.After(24 * time.Hour):
-				klog.Warningf("24h timer expired for ProviderConfig %s, forcing metrics cleanup", key)
+				logger.Info("forcing cleanup for tenant after 24 hours of inactivity", "key", key)
 				m.ForceCleanupTenant(key)
 			}
 		}(pcKey, timerCtx)
@@ -308,18 +331,23 @@ func (m *manager) StopControllersForProviderConfig(ctx context.Context, pc *unst
 		m.controllers.Delete(pcKey)
 		if cs.stopCh != nil {
 			close(cs.stopCh)
-			klog.Info("Signaled controller stop")
+			logger.Info("Signaled controller stop")
 		} else {
-			klog.Info("Controllers for provider config already stopped")
+			logger.Info("Controllers for provider config already stopped")
 		}
 	} else {
-		klog.Info("Controllers for provider config do not exist")
+		logger.Info("Controllers for provider config do not exist")
 	}
 
-	if err := m.removeFinalizer(ctx, pc.GetName()); err != nil {
+	notFound, err := m.removeFinalizer(ctx, logger, pc.GetName())
+	if err != nil {
 		return fmt.Errorf("failed to delete finalizer %s for provider config %s: %w", m.finalizerName, pcKey, err)
 	}
-	klog.Info("Stopped controllers for provider config")
+	if notFound {
+		logger.Info("ProviderConfig not found while stopping controllers; skipping finalizer removal")
+		return nil
+	}
+	logger.Info("Stopped controllers for provider config")
 	return nil
 }
 
