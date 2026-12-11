@@ -78,7 +78,29 @@ func (g *DefaultConfCreator) GCEConfForProviderConfig(providerConfig *providerco
 		config.Global.NetworkURL = subnetworkParts[len(subnetworkParts)-1]
 	}
 
-	config.Global.NetworkProjectID = providerConfig.Spec.ProjectID
+	config.Global.NetworkProjectID = networkProjectID(providerConfig)
 
 	return config, nil
+}
+
+// networkProjectID returns the ID of the project that owns the tenant VPC.
+//
+// The project is taken from the `projects/{project}/...` segment of
+// providerConfig.Spec.NetworkConfig.Network only when NetworkProjectNumber is
+// set and differs from ProjectNumber (Shared VPC). Otherwise it returns
+// providerConfig.Spec.ProjectID. This keeps existing same-project tenants
+// unchanged, including those whose network path uses the project number, which
+// would otherwise make controllers treat the tenant as a Shared VPC tenant.
+func networkProjectID(providerConfig *providerconfigv1.ProviderConfig) string {
+	spec := providerConfig.Spec
+	if spec.NetworkConfig.NetworkProjectNumber == 0 || spec.NetworkConfig.NetworkProjectNumber == spec.ProjectNumber {
+		return spec.ProjectID
+	}
+	parts := strings.Split(spec.NetworkConfig.Network, "/")
+	for i := 0; i+1 < len(parts); i++ {
+		if parts[i] == "projects" && parts[i+1] != "" {
+			return parts[i+1]
+		}
+	}
+	return spec.ProjectID
 }

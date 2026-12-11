@@ -30,9 +30,20 @@ type ProviderConfigList struct {
 
 // ProviderNetworkConfig defines the network configuration.
 type ProviderNetworkConfig struct {
-	// Network is the name of the VPC in the format projects/{project}/global/networks/{networkName}.
-	// Format is `projects/{tenantProject}/global/networks/{network}`.
+	// Network is the VPC resource path in the format
+	// `projects/{networkProject}/global/networks/{network}`.
+	// {networkProject} is the project ID (never the project number) of the
+	// project that owns the VPC. It is the tenant project for same-project VPCs,
+	// or the host project for Shared VPC.
 	Network string `json:"network"`
+	// NetworkProjectNumber is the GCP project number of the project that owns
+	// the VPC referenced by Network. For Shared VPC this is the host project
+	// number. Omitted (0) means the VPC is owned by the project identified by
+	// ProjectNumber.
+	//
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Optional
+	NetworkProjectNumber int64 `json:"networkProjectNumber,omitempty"`
 	// SubnetInfo contains information about a specific Subnet within the VPC.
 	SubnetInfo ProviderConfigSubnetInfo `json:"subnetInfo"`
 }
