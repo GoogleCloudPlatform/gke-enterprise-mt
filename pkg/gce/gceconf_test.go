@@ -621,3 +621,113 @@ func TestDefaultConfigImmutability(t *testing.T) {
 		t.Errorf("GCEConfForProviderConfig(nil) after modification returned NetworkURL: got %q, want %q", secondCallConfig.Global.NetworkURL, expectedDefaultNetworkURL)
 	}
 }
+
+func TestGCEConfForProviderConfigNetworkProjectID(t *testing.T) {
+	const (
+		tenantProjectID     = "tenant-project"
+		tenantProjectNumber = 12345
+		hostProjectNumber   = 67890
+	)
+	testCases := []struct {
+		name                 string
+		network              string
+		networkProjectNumber int64
+		wantNetworkProjectID string
+		wantNetworkName      string
+	}{
+		{
+			name:                 "shared VPC host project path",
+			network:              "projects/host-project/global/networks/shared-vpc",
+			networkProjectNumber: hostProjectNumber,
+			wantNetworkProjectID: "host-project",
+			wantNetworkName:      "shared-vpc",
+		},
+		{
+			name:                 "shared VPC full compute URL",
+			network:              "https://www.googleapis.com/compute/v1/projects/host-project/global/networks/shared-vpc",
+			networkProjectNumber: hostProjectNumber,
+			wantNetworkProjectID: "host-project",
+			wantNetworkName:      "shared-vpc",
+		},
+		{
+			name:                 "shared VPC unqualified network name falls back to spec project",
+			network:              "shared-vpc",
+			networkProjectNumber: hostProjectNumber,
+			wantNetworkProjectID: tenantProjectID,
+			wantNetworkName:      "shared-vpc",
+		},
+		{
+			name:                 "shared VPC empty project segment falls back to spec project",
+			network:              "projects//global/networks/shared-vpc",
+			networkProjectNumber: hostProjectNumber,
+			wantNetworkProjectID: tenantProjectID,
+			wantNetworkName:      "shared-vpc",
+		},
+		{
+			name:                 "same project path without network project number",
+			network:              "projects/tenant-project/global/networks/tenant-vpc",
+			wantNetworkProjectID: tenantProjectID,
+			wantNetworkName:      "tenant-vpc",
+		},
+		{
+			name:                 "same project path with project number segment keeps spec project ID",
+			network:              "projects/12345/global/networks/tenant-vpc",
+			wantNetworkProjectID: tenantProjectID,
+			wantNetworkName:      "tenant-vpc",
+		},
+		{
+			name:                 "network project number equal to project number keeps spec project ID",
+			network:              "projects/12345/global/networks/tenant-vpc",
+			networkProjectNumber: tenantProjectNumber,
+			wantNetworkProjectID: tenantProjectID,
+			wantNetworkName:      "tenant-vpc",
+		},
+		{
+			name:                 "unqualified network name uses spec project",
+			network:              "tenant-vpc",
+			wantNetworkProjectID: tenantProjectID,
+			wantNetworkName:      "tenant-vpc",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			creator := NewDefaultConfCreator(&Config{
+				Global: Global{
+					ProjectID:        "default-project",
+					NetworkName:      "default",
+					NetworkProjectID: "default-project",
+					NetworkURL:       "default",
+				},
+			})
+			pc := &providerconfigv1.ProviderConfig{
+				Spec: providerconfigv1.ProviderConfigSpec{
+					ProjectID:     tenantProjectID,
+					ProjectNumber: tenantProjectNumber,
+					NetworkConfig: providerconfigv1.ProviderNetworkConfig{
+						Network:              tc.network,
+						NetworkProjectNumber: tc.networkProjectNumber,
+					},
+					AuthConfig: &providerconfigv1.AuthConfig{
+						TokenURL:  "https://gkeauth.googleapis.com/v1/projects/12345/locations/us-central1/tenants/tenant:generateTenantToken",
+						TokenBody: `{"projectNumber":12345,"clusterId":"tenant"}`,
+					},
+				},
+			}
+
+			got, err := creator.GCEConfForProviderConfig(pc)
+			if err != nil {
+				t.Fatalf("GCEConfForProviderConfig(%+v) returned unexpected error: %v", pc, err)
+			}
+			if got.Global.NetworkProjectID != tc.wantNetworkProjectID {
+				t.Errorf("GCEConfForProviderConfig(%+v).Global.NetworkProjectID = %q, want %q", pc, got.Global.NetworkProjectID, tc.wantNetworkProjectID)
+			}
+			if got.Global.NetworkName != tc.wantNetworkName {
+				t.Errorf("GCEConfForProviderConfig(%+v).Global.NetworkName = %q, want %q", pc, got.Global.NetworkName, tc.wantNetworkName)
+			}
+			if got.Global.ProjectID != tenantProjectID {
+				t.Errorf("GCEConfForProviderConfig(%+v).Global.ProjectID = %q, want %q", pc, got.Global.ProjectID, tenantProjectID)
+			}
+		})
+	}
+}
