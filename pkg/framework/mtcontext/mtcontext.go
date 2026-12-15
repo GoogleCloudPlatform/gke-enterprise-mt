@@ -12,12 +12,16 @@ type tenantUIDKeyType struct{}
 var tenantUIDKey tenantUIDKeyType
 
 // TenantUIDFromContext returns the tenant UID from the context.
+// It returns nil if ctx is nil or if no non-empty tenant UID is set.
 func TenantUIDFromContext(ctx context.Context) any {
-	v := ctx.Value(tenantUIDKey)
-	if v == nil {
+	if ctx == nil {
 		return nil
 	}
-	return fmt.Sprintf("tenant-uid:%v", v)
+	v, ok := ctx.Value(tenantUIDKey).(string)
+	if !ok || v == "" {
+		return nil
+	}
+	return fmt.Sprintf("tenant-uid:%s", v)
 }
 
 // ContextWithTenantUID returns a context with the tenant UID.
