@@ -1,14 +1,18 @@
 package framework
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"k8s.io/klog/v2"
 	"github.com/prometheus/client_golang/prometheus"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -1597,5 +1601,50 @@ func TestManagerStartRecoversMetricAfterFinalizerRestoreFailure(t *testing.T) {
 	}
 	if got := mockStarter.getStartCallCount(); got != 1 {
 		t.Errorf("mockStarter.getStartCallCount() = %d, want 1", got)
+	}
+}
+
+// TestManagerLogsIncludeProviderConfigName verifies that per-ProviderConfig
+// manager log lines are tagged with the ProviderConfig name, including the
+// finalizer helper lines.
+func TestManagerLogsIncludeProviderConfigName(t *testing.T) {
+	var buf bytes.Buffer
+	klog.LogToStderr(false)
+	klog.SetOutput(&buf)
+	t.Cleanup(func() {
+		klog.LogToStderr(true)
+		klog.SetOutput(os.Stderr)
+	})
+
+	dynamicClient := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), nil)
+	manager := newManager(dynamicClient, "test-finalizer", newMockControllerStarter())
+	// The ProviderConfig is not created in the fake client, so removing its
+	// finalizer logs the "not found" message.
+	pc := createTestProviderConfig("test-pc")
+
+	if err := manager.StopControllersForProviderConfig(context.Background(), pc); err != nil {
+		t.Fatalf("StopControllersForProviderConfig() failed: %v", err)
+	}
+	klog.Flush()
+
+	for _, msg := range []string{
+		"tenant UID from Spec.PrincipalInfo.ID is empty, fallback to pc.Name",
+		"Controllers for provider config do not exist",
+		"ProviderConfig not found while stopping controllers; skipping finalizer removal",
+	} {
+		var line string
+		for _, l := range strings.Split(buf.String(), "\n") {
+			if strings.Contains(l, msg) {
+				line = l
+				break
+			}
+		}
+		if line == "" {
+			t.Errorf("Log output has no line containing %q:\n%s", msg, buf.String())
+			continue
+		}
+		if want := `providerConfigName="test-pc"`; !strings.Contains(line, want) {
+			t.Errorf("Log line = %q, want it to contain %s", line, want)
+		}
 	}
 }
