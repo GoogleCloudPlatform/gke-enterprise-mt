@@ -621,3 +621,213 @@ func TestDefaultConfigImmutability(t *testing.T) {
 		t.Errorf("GCEConfForProviderConfig(nil) after modification returned NetworkURL: got %q, want %q", secondCallConfig.Global.NetworkURL, expectedDefaultNetworkURL)
 	}
 }
+
+func TestGCEConfForProviderConfigNetworkProjectID(t *testing.T) {
+	const (
+		tenantProjectID     = "tenant-project"
+		tenantProjectNumber = 12345
+		hostProjectNumber   = 67890
+	)
+	testCases := []struct {
+		name                 string
+		network              string
+		apiEndpoint          string
+		networkProjectNumber int64
+		wantNetworkProjectID string
+		wantNetworkName      string
+		wantErr              bool
+	}{
+		{
+			name:                 "shared_vpc_host_project_path",
+			network:              "projects/host-project/global/networks/shared-vpc",
+			networkProjectNumber: hostProjectNumber,
+			wantNetworkProjectID: "host-project",
+			wantNetworkName:      "shared-vpc",
+		},
+		{
+			name:                 "shared_vpc_full_compute_url",
+			network:              "https://www.googleapis.com/compute/v1/projects/host-project/global/networks/shared-vpc",
+			networkProjectNumber: hostProjectNumber,
+			wantNetworkProjectID: "host-project",
+			wantNetworkName:      "shared-vpc",
+		},
+		{
+			name:                 "shared_vpc_compute_googleapis_url",
+			network:              "https://compute.googleapis.com/compute/v1/projects/host-project/global/networks/shared-vpc",
+			networkProjectNumber: hostProjectNumber,
+			wantNetworkProjectID: "host-project",
+			wantNetworkName:      "shared-vpc",
+		},
+		{
+			name:                 "shared_vpc_staging_api_version_url",
+			network:              "https://www.googleapis.com/compute/staging_v1/projects/host-project/global/networks/shared-vpc",
+			networkProjectNumber: hostProjectNumber,
+			wantNetworkProjectID: "host-project",
+			wantNetworkName:      "shared-vpc",
+		},
+		{
+			name:                 "shared_vpc_configured_api_endpoint_url",
+			network:              "https://compute.example-universe.goog/compute/v1/projects/host-project/global/networks/shared-vpc",
+			apiEndpoint:          "https://compute.example-universe.goog/compute/v1",
+			networkProjectNumber: hostProjectNumber,
+			wantNetworkProjectID: "host-project",
+			wantNetworkName:      "shared-vpc",
+		},
+		{
+			name:                 "shared_vpc_domain_scoped_project",
+			network:              "projects/example.com:host-project/global/networks/shared-vpc",
+			networkProjectNumber: hostProjectNumber,
+			wantNetworkProjectID: "example.com:host-project",
+			wantNetworkName:      "shared-vpc",
+		},
+		{
+			name:                 "shared_vpc_legacy_short_project",
+			network:              "projects/abc/global/networks/shared-vpc",
+			networkProjectNumber: hostProjectNumber,
+			wantNetworkProjectID: "abc",
+			wantNetworkName:      "shared-vpc",
+		},
+		{
+			name:                 "shared_vpc_domain_scoped_numeric_project",
+			network:              "projects/example.com:67890/global/networks/shared-vpc",
+			networkProjectNumber: hostProjectNumber,
+			wantErr:              true,
+		},
+		{
+			name:                 "shared_vpc_wildcard_project",
+			network:              "projects/-/global/networks/shared-vpc",
+			networkProjectNumber: hostProjectNumber,
+			wantErr:              true,
+		},
+		{
+			name:                 "shared_vpc_leading_hyphen_project",
+			network:              "projects/-host-project/global/networks/shared-vpc",
+			networkProjectNumber: hostProjectNumber,
+			wantErr:              true,
+		},
+		{
+			name:                 "shared_vpc_trailing_hyphen_project",
+			network:              "projects/host-project-/global/networks/shared-vpc",
+			networkProjectNumber: hostProjectNumber,
+			wantErr:              true,
+		},
+		{
+			name:                 "shared_vpc_tenant_project_path",
+			network:              "projects/tenant-project/global/networks/shared-vpc",
+			networkProjectNumber: hostProjectNumber,
+			wantErr:              true,
+		},
+		{
+			name:                 "shared_vpc_unqualified_network",
+			network:              "shared-vpc",
+			networkProjectNumber: hostProjectNumber,
+			wantErr:              true,
+		},
+		{
+			name:                 "shared_vpc_empty_project_segment",
+			network:              "projects//global/networks/shared-vpc",
+			networkProjectNumber: hostProjectNumber,
+			wantErr:              true,
+		},
+		{
+			name:                 "shared_vpc_numeric_project",
+			network:              "projects/67890/global/networks/shared-vpc",
+			networkProjectNumber: hostProjectNumber,
+			wantErr:              true,
+		},
+		{
+			name:                 "shared_vpc_untrusted_url_host",
+			network:              "https://untrusted.example/projects/host-project/global/networks/shared-vpc",
+			networkProjectNumber: hostProjectNumber,
+			wantErr:              true,
+		},
+		{
+			name:                 "shared_vpc_trailing_segments",
+			network:              "projects/host-project/global/networks/shared-vpc/extra",
+			networkProjectNumber: hostProjectNumber,
+			wantErr:              true,
+		},
+		{
+			name:                 "shared_vpc_query_in_network_name",
+			network:              "projects/host-project/global/networks/shared-vpc?x=y",
+			networkProjectNumber: hostProjectNumber,
+			wantErr:              true,
+		},
+		{
+			name:                 "negative_network_project_number",
+			network:              "projects/host-project/global/networks/shared-vpc",
+			networkProjectNumber: -1,
+			wantErr:              true,
+		},
+		{
+			name:                 "same_project_without_network_project_number",
+			network:              "projects/tenant-project/global/networks/tenant-vpc",
+			wantNetworkProjectID: tenantProjectID,
+			wantNetworkName:      "tenant-vpc",
+		},
+		{
+			name:                 "same_project_with_project_number_segment",
+			network:              "projects/12345/global/networks/tenant-vpc",
+			wantNetworkProjectID: tenantProjectID,
+			wantNetworkName:      "tenant-vpc",
+		},
+		{
+			name:                 "network_project_number_equals_project_number",
+			network:              "projects/12345/global/networks/tenant-vpc",
+			networkProjectNumber: tenantProjectNumber,
+			wantNetworkProjectID: tenantProjectID,
+			wantNetworkName:      "tenant-vpc",
+		},
+		{
+			name:                 "unqualified_network_name",
+			network:              "tenant-vpc",
+			wantNetworkProjectID: tenantProjectID,
+			wantNetworkName:      "tenant-vpc",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			creator := NewDefaultConfCreator(&Config{
+				Global: Global{
+					ProjectID:        "default-project",
+					NetworkName:      "default",
+					NetworkProjectID: "default-project",
+					NetworkURL:       "default",
+					APIEndpoint:      tc.apiEndpoint,
+				},
+			})
+			pc := &providerconfigv1.ProviderConfig{
+				Spec: providerconfigv1.ProviderConfigSpec{
+					ProjectID:     tenantProjectID,
+					ProjectNumber: tenantProjectNumber,
+					NetworkConfig: providerconfigv1.ProviderNetworkConfig{
+						Network:              tc.network,
+						NetworkProjectNumber: tc.networkProjectNumber,
+					},
+					AuthConfig: &providerconfigv1.AuthConfig{
+						TokenURL:  "https://gkeauth.googleapis.com/v1/projects/12345/locations/us-central1/tenants/tenant:generateTenantToken",
+						TokenBody: `{"projectNumber":12345,"clusterId":"tenant"}`,
+					},
+				},
+			}
+
+			got, err := creator.GCEConfForProviderConfig(pc)
+			if gotErr := err != nil; gotErr != tc.wantErr {
+				t.Fatalf("GCEConfForProviderConfig(%+v) returned error: %v, want error: %t", pc, err, tc.wantErr)
+			}
+			if tc.wantErr {
+				return
+			}
+			if got.Global.NetworkProjectID != tc.wantNetworkProjectID {
+				t.Errorf("GCEConfForProviderConfig(%+v).Global.NetworkProjectID = %q, want %q", pc, got.Global.NetworkProjectID, tc.wantNetworkProjectID)
+			}
+			if got.Global.NetworkName != tc.wantNetworkName {
+				t.Errorf("GCEConfForProviderConfig(%+v).Global.NetworkName = %q, want %q", pc, got.Global.NetworkName, tc.wantNetworkName)
+			}
+			if got.Global.ProjectID != tenantProjectID {
+				t.Errorf("GCEConfForProviderConfig(%+v).Global.ProjectID = %q, want %q", pc, got.Global.ProjectID, tenantProjectID)
+			}
+		})
+	}
+}
