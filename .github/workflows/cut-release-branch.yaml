@@ -1,0 +1,191 @@
+name: Cut Kubernetes Release Branch
+
+on:
+  schedule:
+    # Daily check for new upstream Kubernetes GA minor releases (06:00 UTC).
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+    inputs:
+      k8s_minor:
+        description: 'Optional target Kubernetes minor (e.g. 38). Leave empty to auto-detect latest GA v0.<minor>.0.'
+        required: false
+        type: string
+      dry_run:
+        description: 'Detect and log target release without opening a PR.'
+        required: false
+        default: false
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: cut-release-branch
+  cancel-in-progress: false
+
+jobs:
+  bump-k8s:
+    runs-on: ubuntu-latest
+    if: github.repository == 'GoogleCloudPlatform/gke-enterprise-mt'
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.BOT_PAT || secrets.GITHUB_TOKEN }}
+
+      - name: Detect new Kubernetes GA minor release
+        id: detect
+        env:
+          GH_TOKEN: ${{ secrets.BOT_PAT || secrets.GITHUB_TOKEN }}
+          INPUT_K8S_MINOR: ${{ inputs.k8s_minor }}
+        run: |
+          set -euo pipefail
+
+          CURRENT_VER=$(awk '$1 == "k8s.io/client-go" {print $2; exit}' go.mod)
+          if [[ ! "$CURRENT_VER" =~ ^v0\.([0-9]+)\.[0-9]+ ]]; then
+            echo "ERROR: Could not parse k8s.io/client-go version from go.mod: $CURRENT_VER" >&2
+            exit 1
+          fi
+          CURRENT_MINOR="${BASH_REMATCH[1]}"
+          echo "Current main k8s.io/client-go minor: 1.${CURRENT_MINOR} (${CURRENT_VER})"
+
+          if [[ -n "$INPUT_K8S_MINOR" ]]; then
+            if [[ ! "$INPUT_K8S_MINOR" =~ ^[0-9]+$ ]]; then
+              echo "ERROR: k8s_minor must be numeric (got: $INPUT_K8S_MINOR)" >&2
+              exit 1
+            fi
+            TARGET_MINOR="$INPUT_K8S_MINOR"
+          else
+            TARGET_MINOR=$(
+              gh api --paginate "repos/kubernetes/client-go/git/matching-refs/tags/v0." --jq '.[].ref' \
+                | sed -nE 's|^refs/tags/v0\.([0-9]+)\.0$|\1|p' \
+                | sort -n \
+                | tail -n 1
+            )
+          fi
+
+          if [[ -z "$TARGET_MINOR" ]]; then
+            echo "No upstream GA k8s.io/client-go v0.<minor>.0 tag found."
+            echo "should_bump=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Latest upstream GA k8s.io/client-go minor: 1.${TARGET_MINOR}"
+
+          if (( TARGET_MINOR <= CURRENT_MINOR )); then
+            echo "main is already on Kubernetes 1.${CURRENT_MINOR} (>= 1.${TARGET_MINOR}). Nothing to do."
+            echo "should_bump=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Verify all required k8s.io modules have published v0.<minor>.0 GA tags.
+          for repo in client-go api apimachinery; do
+            if ! gh api "repos/kubernetes/${repo}/git/ref/tags/v0.${TARGET_MINOR}.0" >/dev/null 2>&1; then
+              echo "Tag v0.${TARGET_MINOR}.0 is not yet published on kubernetes/${repo}. Skipping until all modules are ready."
+              echo "should_bump=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+
+          TARGET_RELEASE_BRANCH="release-1.${TARGET_MINOR}"
+          if git ls-remote --exit-code --heads origin "${TARGET_RELEASE_BRANCH}" >/dev/null 2>&1; then
+            echo "Branch ${TARGET_RELEASE_BRANCH} already exists. Skipping."
+            echo "should_bump=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          BUMP_BRANCH="automation/bump-k8s-1.${TARGET_MINOR}"
+          OPEN_PRS=$(gh pr list --state open --base main --head "${BUMP_BRANCH}" --json number --jq 'length')
+          if [[ "${OPEN_PRS}" != "0" ]]; then
+            echo "An open PR already exists for ${BUMP_BRANCH}. Skipping."
+            echo "should_bump=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Determine required Go version from upstream k8s.io/client-go go.mod.
+          CURRENT_GO=$(awk '$1 == "go" {print $2; exit}' go.mod)
+          CLIENT_GO_MOD=$(curl -fsSL "https://raw.githubusercontent.com/kubernetes/client-go/v0.${TARGET_MINOR}.0/go.mod")
+          REQ_GO=$(printf '%s\n' "$CLIENT_GO_MOD" | awk '$1 == "go" {print $2; exit}')
+          TARGET_GO=$(printf '%s\n%s\n' "$CURRENT_GO" "$REQ_GO" | sort -V | tail -n 1)
+          TARGET_GO_MINOR=$(printf '%s\n' "$TARGET_GO" | awk -F. '{print $1 "." $2}')
+
+          echo "Current Go: ${CURRENT_GO}, client-go v0.${TARGET_MINOR}.0 requires: ${REQ_GO} -> using Go ${TARGET_GO} (${TARGET_GO_MINOR})"
+
+          {
+            echo "should_bump=true"
+            echo "current_minor=${CURRENT_MINOR}"
+            echo "target_minor=${TARGET_MINOR}"
+            echo "bump_branch=${BUMP_BRANCH}"
+            echo "target_go=${TARGET_GO}"
+            echo "target_go_minor=${TARGET_GO_MINOR}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Go
+        if: steps.detect.outputs.should_bump == 'true' && inputs.dry_run != true
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '${{ steps.detect.outputs.target_go_minor }}.x'
+          check-latest: true
+
+      - name: Bump Kubernetes dependencies and open PR
+        if: steps.detect.outputs.should_bump == 'true' && inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ secrets.BOT_PAT || secrets.GITHUB_TOKEN }}
+          CURRENT_MINOR: ${{ steps.detect.outputs.current_minor }}
+          TARGET_MINOR: ${{ steps.detect.outputs.target_minor }}
+          BUMP_BRANCH: ${{ steps.detect.outputs.bump_branch }}
+          TARGET_GO: ${{ steps.detect.outputs.target_go }}
+          TARGET_GO_MINOR: ${{ steps.detect.outputs.target_go_minor }}
+        run: |
+          set -euo pipefail
+
+          git checkout -B "${BUMP_BRANCH}" origin/main
+
+          # Update Go version in go.mod and .prow/config.yaml if required.
+          CURRENT_GO=$(awk '$1 == "go" {print $2; exit}' go.mod)
+          if [[ "${TARGET_GO}" != "${CURRENT_GO}" ]]; then
+            go mod edit -go="${TARGET_GO}"
+            sed -i -E "s|(image:[[:space:]]*golang:)[0-9]+\.[0-9]+|\1${TARGET_GO_MINOR}|g" .prow/config.yaml
+          fi
+
+          go get \
+            "k8s.io/api@v0.${TARGET_MINOR}.0" \
+            "k8s.io/apimachinery@v0.${TARGET_MINOR}.0" \
+            "k8s.io/client-go@v0.${TARGET_MINOR}.0"
+
+          bash hack/update-codegen.sh
+          go mod tidy
+          go mod vendor
+
+          git config --local user.name "GKE MT Bot"
+          git config --local user.email "gke-mt-bot@google.com"
+          git add .
+          git commit -m "Bump Kubernetes dependencies to v0.${TARGET_MINOR}.0 for release-1.${TARGET_MINOR}"
+          git push --force-with-lease origin "${BUMP_BRANCH}"
+
+          PR_BODY=$(cat <<EOF
+          Automated Kubernetes minor version upgrade triggered by upstream GA release \`k8s.io/client-go v0.${TARGET_MINOR}.0\`.
+
+          ### Changes
+          - Bump \`k8s.io/api\`, \`k8s.io/apimachinery\`, and \`k8s.io/client-go\` from \`v0.${CURRENT_MINOR}.*\` to \`v0.${TARGET_MINOR}.0\`.
+          - Update Go version in \`go.mod\` (\`${TARGET_GO}\`) and \`.prow/config.yaml\` (\`golang:${TARGET_GO_MINOR}\`) if required by upstream \`client-go\`.
+          - Regenerate API code (\`hack/update-codegen.sh\`), \`go mod tidy\`, and \`go mod vendor\`.
+
+          ### What happens on merge
+          1. \`sync-release-branch.yaml\` automatically cuts \`release-1.${TARGET_MINOR}\` from \`main\` and tags \`v1.${TARGET_MINOR}.0\`.
+          2. Future pushes to \`main\` automatically sync to \`release-1.${TARGET_MINOR}\` and cut \`v1.${TARGET_MINOR}.x\` tags from it.
+          3. \`release-1.${CURRENT_MINOR}\` is frozen; backports to \`release-1.${CURRENT_MINOR}\` require an explicit cherry-pick PR (e.g. \`/cherry-pick release-1.${CURRENT_MINOR}\`).
+
+          **Action required:** Verify Prow build/test pass, then \`/lgtm\` and \`/approve\`.
+          EOF
+          )
+
+          gh pr create \
+            --base main \
+            --head "${BUMP_BRANCH}" \
+            --title "chore: bump Kubernetes dependencies to v0.${TARGET_MINOR}.0 (cut release-1.${TARGET_MINOR})" \
+            --body "${PR_BODY}"

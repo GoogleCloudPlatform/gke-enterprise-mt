@@ -1,0 +1,67 @@
+name: Sync Active Release Branch and Tag
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: sync-release-branch
+  cancel-in-progress: false
+
+jobs:
+  sync-and-tag:
+    runs-on: ubuntu-latest
+    if: github.repository == 'GoogleCloudPlatform/gke-enterprise-mt'
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.BOT_PAT || secrets.GITHUB_TOKEN }}
+
+      - name: Sync active release branch and cut tag
+        env:
+          GH_TOKEN: ${{ secrets.BOT_PAT || secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          git config --local user.name "GKE MT Bot"
+          git config --local user.email "gke-mt-bot@google.com"
+          git fetch origin --tags
+
+          CLIENT_GO_VER=$(awk '$1 == "k8s.io/client-go" {print $2; exit}' go.mod)
+          if [[ ! "$CLIENT_GO_VER" =~ ^v0\.([0-9]+)\.[0-9]+ ]]; then
+            echo "ERROR: Could not parse k8s.io/client-go version from go.mod: $CLIENT_GO_VER" >&2
+            exit 1
+          fi
+          K8S_MINOR="${BASH_REMATCH[1]}"
+          TARGET_BRANCH="release-1.${K8S_MINOR}"
+          echo "Active Kubernetes minor on main: 1.${K8S_MINOR} -> target branch: ${TARGET_BRANCH}"
+
+          if git ls-remote --exit-code --heads origin "${TARGET_BRANCH}" >/dev/null 2>&1; then
+            git fetch origin "refs/heads/${TARGET_BRANCH}:refs/remotes/origin/${TARGET_BRANCH}"
+            if git merge-base --is-ancestor "refs/remotes/origin/${TARGET_BRANCH}" HEAD; then
+              echo "Fast-forwarding ${TARGET_BRANCH} to main ($(git rev-parse --short HEAD))..."
+              git push origin "HEAD:refs/heads/${TARGET_BRANCH}"
+              bash hack/tag-release.sh --branch "${TARGET_BRANCH}" --yes --create-release
+            elif [[ "${K8S_MINOR}" == "37" ]]; then
+              echo "WARNING: Legacy branch release-1.37 diverged from main; skipping fast-forward."
+              echo "Running transitional v1.37.x tagging fallback on main until release-1.38 cuts."
+              bash hack/tag-release.sh --branch main --allow-main-fallback --yes --create-release
+            else
+              echo "ERROR: Active release branch ${TARGET_BRANCH} has diverged from main and cannot be fast-forwarded." >&2
+              echo "Reconcile ${TARGET_BRANCH} with main before cutting new releases." >&2
+              exit 1
+            fi
+          else
+            echo "Creating new release branch ${TARGET_BRANCH} from main ($(git rev-parse --short HEAD))..."
+            git push origin "HEAD:refs/heads/${TARGET_BRANCH}"
+            bash hack/tag-release.sh --branch "${TARGET_BRANCH}" --yes --create-release
+          fi

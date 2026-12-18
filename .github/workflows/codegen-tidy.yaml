@@ -4,11 +4,15 @@ on:
   pull_request:
     branches:
       - main
+      - 'release-1.*'
     paths:
-      - 'pkg/apis/**'
+      - 'pkg/**'
+      - 'cmd/**'
       - 'go.mod'
       - 'go.sum'
       - 'hack/update-codegen.sh'
+
+permissions: {}
 
 jobs:
   codegen-tidy:
@@ -18,14 +22,14 @@ jobs:
       contents: write
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.ref }}
           repository: ${{ github.event.pull_request.head.repo.full_name }}
           token: ${{ secrets.BOT_PAT || secrets.GITHUB_TOKEN }}
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: 'go.mod'
 
@@ -40,13 +44,15 @@ jobs:
 
       - name: Determine Action
         id: determine_action
+        env:
+          IS_FORK: ${{ github.event.pull_request.head.repo.fork }}
+          BRANCH_NAME: ${{ github.event.pull_request.head.ref }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
         run: |
-          IS_FORK="${{ github.event.pull_request.head.repo.fork }}"
-          BRANCH_NAME="${{ github.event.pull_request.head.ref }}"
-          if [ "$IS_FORK" = "false" ] && [[ "$BRANCH_NAME" =~ ^copybara-sync ]]; then
-            echo "mode=push" >> $GITHUB_OUTPUT
+          if [ "$IS_FORK" = "false" ] && [ "$BASE_REF" = "main" ] && [[ "$BRANCH_NAME" =~ ^copybara-sync ]]; then
+            echo "mode=push" >> "$GITHUB_OUTPUT"
           else
-            echo "mode=verify" >> $GITHUB_OUTPUT
+            echo "mode=verify" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Commit and Push Changes (Auto-commit Mode)
@@ -66,7 +72,7 @@ jobs:
         if: steps.determine_action.outputs.mode == 'verify'
         run: |
           if [ -n "$(git status --porcelain)" ]; then
-            echo "Detected changes after codegen/tidy. Please run 'hack/update-codegen.sh' and 'go mod tidy' locally and commit changes."
+            echo "Detected changes after codegen/tidy. Please run 'hack/update-codegen.sh', 'go mod tidy', and 'go mod vendor' locally and commit changes."
             git status --porcelain
             git diff
             exit 1

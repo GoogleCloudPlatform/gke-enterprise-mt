@@ -2,100 +2,184 @@ name: PR Policy Checks & Auto-Merge
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, edited]
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
     branches:
       - main
+      - 'release-1.*'
+
+permissions: {}
 
 jobs:
   policy-checks:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      pull-requests: write # Required for enabling auto-merge
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - name: Checkout PR head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.ref }}
-          repository: ${{ github.event.pull_request.head.repo.full_name }}
-          token: ${{ secrets.BOT_PAT || secrets.GITHUB_TOKEN }}
+          ref: refs/pull/${{ github.event.pull_request.number }}/head
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Prepare Upstream Remote
+      - name: Fetch base branches
+        env:
+          BASE_REPO: ${{ github.event.pull_request.base.repo.full_name }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
         run: |
-          git remote add upstream-target https://github.com/${{ github.event.pull_request.base.repo.full_name }}.git 2>/dev/null || true
+          set -euo pipefail
+          git remote add upstream-target "https://github.com/${BASE_REPO}.git" 2>/dev/null || true
           git fetch upstream-target main
+          if [[ "${BASE_REF}" != "main" ]]; then
+            git fetch upstream-target "${BASE_REF}"
+          fi
 
-      - name: Code Lock Check
-        if: github.event.pull_request.head.ref != 'copybara-sync-pr-jobs'
+      - name: Code Lock Check (main)
+        if: github.event.pull_request.base.ref == 'main' && github.event.pull_request.head.ref != 'copybara-sync-pr-jobs'
         run: |
-          CHANGED_FILES=$(git diff --name-only upstream-target/main...HEAD)
-          for file in $CHANGED_FILES; do
-            if [[ "$file" =~ ^pkg/apis/ ]] || [[ "$file" =~ ^pkg/filteredinformer/ ]] || [[ "$file" =~ ^pkg/framework/ ]]; then
-              echo "ERROR: File $file is managed internally and cannot be modified directly on GitHub."
-              echo "This repository is a mirror. Please modify the code internally."
+          set -euo pipefail
+          while IFS= read -r file; do
+            [[ -z "$file" ]] && continue
+            # Allow generated API files and generated client trees (updated by codegen-tidy / K8s bumps).
+            if [[ "$file" =~ ^pkg/apis/.*/zz_generated\..*\.go$ ]] || [[ "$file" =~ ^pkg/(providerconfig|tenant)/client/ ]]; then
+              continue
+            fi
+            # Block direct edits to internally managed, Copybara-synced source directories.
+            if [[ "$file" =~ ^pkg/(apis|filteredinformer|framework|gce|mtmetrics|mtlinter|providerconfigcr)/ ]] || [[ "$file" =~ ^cmd/mtlinter/ ]]; then
+              echo "ERROR: File $file is managed internally and synced via Copybara."
+              echo "This repository is a mirror. Submit changes to the internal repository instead of modifying them directly on GitHub."
               exit 1
             fi
-          done
+          done < <(git diff --name-only upstream-target/main...HEAD)
 
-      - name: Version Bump Check (GitHub-specific changes)
-        if: github.event.pull_request.head.ref != 'copybara-sync-pr-jobs'
-        env:
-          PR_BODY: ${{ github.event.pull_request.body }}
+      - name: K8s Dependency Consistency Check (main)
+        if: github.event.pull_request.base.ref == 'main'
         run: |
-          if echo "$PR_BODY" | grep -qi "NO_VERSION_BUMP"; then
-            echo "Bypassing version bump check due to NO_VERSION_BUMP in PR description."
-            exit 0
-          fi
-          CHANGED_FILES=$(git diff --name-only upstream-target/main...HEAD)
-          NON_SYNCED_CHANGED=false
-          VERSION_CHANGED=false
-          for file in $CHANGED_FILES; do
-            if [[ "$file" == "pkg/VERSION" ]]; then
-              VERSION_CHANGED=true
-            elif [[ "$file" =~ ^pkg/apis/ ]] || [[ "$file" =~ ^pkg/filteredinformer/ ]] || [[ "$file" =~ ^pkg/framework/ ]]; then
-              # Managed internally, Code Lock Check will handle it
-              true
-            else
-              NON_SYNCED_CHANGED=true
+          set -euo pipefail
+          extract_minor() {
+            local mod="$1"
+            local ver
+            ver=$(awk -v m="$mod" '$1 == m {print $2; exit}' go.mod)
+            if [[ ! "$ver" =~ ^v0\.([0-9]+)\.[0-9]+ ]]; then
+              echo "ERROR: Could not parse v0.<minor>.<patch> for ${mod} in go.mod (found: '${ver}')" >&2
+              exit 1
             fi
-          done
-          if [ "$NON_SYNCED_CHANGED" = true ] && [ "$VERSION_CHANGED" = false ]; then
-            echo "ERROR: You modified GitHub-specific files but did not update pkg/VERSION."
-            echo "Please increment pkg/VERSION to trigger a release."
+            echo "${BASH_REMATCH[1]}"
+          }
+          M_CLIENT=$(extract_minor "k8s.io/client-go")
+          M_API=$(extract_minor "k8s.io/api")
+          M_MACH=$(extract_minor "k8s.io/apimachinery")
+          if [[ "$M_CLIENT" != "$M_API" || "$M_CLIENT" != "$M_MACH" ]]; then
+            echo "ERROR: k8s.io dependency minors in go.mod must match (client-go=0.${M_CLIENT}, api=0.${M_API}, apimachinery=0.${M_MACH})."
             exit 1
           fi
 
-      - name: Verify Version (Downgrade Protection)
-        if: github.event.pull_request.head.ref == 'copybara-sync-pr-jobs'
+      - name: Release Branch Policy & Explicit Cherry-Pick Check
+        if: startsWith(github.event.pull_request.base.ref, 'release-1.')
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
         run: |
-          if ! MAIN_VERSION=$(git show upstream-target/main:pkg/VERSION 2>/dev/null | tr -d '[:space:]'); then
-            echo "pkg/VERSION not found on main branch. Assuming 0.0.0"
-            MAIN_VERSION="0.0.0"
+          set -euo pipefail
+
+          if [[ ! "${BASE_REF}" =~ ^release-1\.([0-9]+)$ ]]; then
+            echo "ERROR: Unexpected release branch name: ${BASE_REF}" >&2
+            exit 1
           fi
-          PR_VERSION=$(cat pkg/VERSION | tr -d '[:space:]')
-          echo "Main branch version: $MAIN_VERSION"
-          echo "PR branch version:   $PR_VERSION"
-          if [ "$MAIN_VERSION" != "$PR_VERSION" ]; then
-            LOWER_VERSION=$(printf '%s\n%s' "$MAIN_VERSION" "$PR_VERSION" | sort -V | head -n1)
-            if [ "$LOWER_VERSION" = "$PR_VERSION" ] && [ "$PR_VERSION" != "$MAIN_VERSION" ]; then
-              echo "ERROR: PR version ($PR_VERSION) is lower than main branch version ($MAIN_VERSION)."
-              echo "If this is a Copybara sync PR, it means GitHub has a newer version."
-              echo "You must update the VERSION file internally to match or exceed $MAIN_VERSION."
+          BRANCH_MINOR="${BASH_REMATCH[1]}"
+
+          # 1. Verify go.mod stays pinned to v0.<BRANCH_MINOR>.* on this release branch.
+          for mod in k8s.io/api k8s.io/apimachinery k8s.io/client-go; do
+            ver=$(awk -v m="$mod" '$1 == m {print $2; exit}' go.mod)
+            if [[ ! "$ver" =~ ^v0\.${BRANCH_MINOR}\.[0-9]+ ]]; then
+              echo "ERROR: ${BASE_REF} must remain pinned to ${mod} v0.${BRANCH_MINOR}.*, found '${ver}'."
               exit 1
             fi
+          done
+
+          # 2. Block direct PRs to the active auto-synced release branch.
+          MAIN_CLIENT_GO=$(git show upstream-target/main:go.mod | awk '$1 == "k8s.io/client-go" {print $2; exit}')
+          if [[ "${MAIN_CLIENT_GO}" =~ ^v0\.([0-9]+)\.[0-9]+ ]]; then
+            ACTIVE_MINOR="${BASH_REMATCH[1]}"
+          else
+            echo "ERROR: Could not parse k8s.io/client-go minor from upstream-target/main:go.mod" >&2
+            exit 1
           fi
 
+          if [[ "${BRANCH_MINOR}" == "${ACTIVE_MINOR}" ]] && git merge-base --is-ancestor "upstream-target/${BASE_REF}" upstream-target/main; then
+            echo "ERROR: ${BASE_REF} is the active release branch and is automatically synced from main."
+            echo "Land internal code changes in the internal repository (synced to main via Copybara),"
+            echo "or target main directly for GitHub-only changes."
+            exit 1
+          fi
+
+          # 3. Require explicit cherry-pick on frozen release branches.
+          has_label() {
+            local target="$1"
+            [[ ",${PR_LABELS}," == *",${target},"* ]]
+          }
+
+          if has_label "cherry-pick/override"; then
+            echo "Allowing branch-specific change due to cherry-pick/override label (still requires OWNER /lgtm + /approve)."
+            exit 0
+          fi
+
+          HAS_INTENT=false
+          if has_label "cherry-pick" || echo "${PR_TITLE}" | grep -qi "cherry-pick" || echo "${PR_BODY}" | grep -qi "cherry-pick"; then
+            HAS_INTENT=true
+          fi
+
+          if [[ "${HAS_INTENT}" != "true" ]]; then
+            echo "ERROR: ${BASE_REF} is a frozen release branch and only accepts explicit cherry-picks."
+            echo "Comment '/cherry-pick ${BASE_REF}' on a merged PR, or open a PR with 'git cherry-pick -x <main-sha>' and the 'cherry-pick' label."
+            exit 1
+          fi
+
+          # Extract all "(cherry picked from commit <sha>)" references from PR commits or PR body.
+          ALL_TEXT=$(printf '%s\n%s\n' "$(git log --format=%B "upstream-target/${BASE_REF}..HEAD")" "${PR_BODY}")
+          CHERRY_SHAS=$(printf '%s\n' "${ALL_TEXT}" | sed -nE 's/.*\(cherry picked from commit ([0-9a-f]{40})\).*/\1/p' | sort -u || true)
+
+          if [[ -z "${CHERRY_SHAS}" ]]; then
+            echo "ERROR: Missing '(cherry picked from commit <40-char-sha>)' trailer."
+            echo "Use '/cherry-pick ${BASE_REF}' on a merged PR or run 'git cherry-pick -x <commit-on-main>'."
+            exit 1
+          fi
+
+          VERIFIED=false
+          while IFS= read -r sha; do
+            [[ -z "${sha}" ]] && continue
+            if git merge-base --is-ancestor "${sha}" upstream-target/main 2>/dev/null; then
+              echo "Verified cherry-pick source commit ${sha} exists on main."
+              VERIFIED=true
+            else
+              echo "ERROR: Cherry-picked commit ${sha} was not found on main."
+              echo "All fixes must land on main first (via Copybara for pkg/** and cmd/**) before cherry-picking to ${BASE_REF}."
+              exit 1
+            fi
+          done <<< "${CHERRY_SHAS}"
+
+          if [[ "${VERIFIED}" != "true" ]]; then
+            echo "ERROR: Could not verify any cherry-pick source commit on main."
+            exit 1
+          fi
+
+  auto-approve-copybara:
+    runs-on: ubuntu-latest
+    if: |
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.head.ref == 'copybara-sync-pr-jobs' &&
+      github.event.pull_request.user.login == 'copybara-service[bot]'
+    permissions:
+      pull-requests: write
+    steps:
       - name: Auto-Approve Copybara PR (Prow & GitHub)
-        if: |
-          github.event.pull_request.head.ref == 'copybara-sync-pr-jobs' && 
-          github.event.pull_request.user.login == 'copybara-service[bot]'
-        run: |
-          # Native GitHub Approval
-          gh pr review "${{ github.event.pull_request.html_url }}" --approve -b "Automated approval for Copybara sync"
-          # Prow Comments (requires GH_TOKEN to belong to an OWNER)
-          gh pr comment "${{ github.event.pull_request.html_url }}" --body "/lgtm"
-          gh pr comment "${{ github.event.pull_request.html_url }}" --body "/approve"
         env:
           GH_TOKEN: ${{ secrets.BOT_PAT || secrets.GITHUB_TOKEN }}
-
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          set -euo pipefail
+          gh pr review "${PR_URL}" --approve -b "Automated approval for Copybara sync"
+          gh pr comment "${PR_URL}" --body "/lgtm"
+          gh pr comment "${PR_URL}" --body "/approve"

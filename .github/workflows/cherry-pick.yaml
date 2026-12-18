@@ -1,0 +1,277 @@
+name: Automated Cherry-Pick
+
+on:
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      commit_sha:
+        description: 'Commit SHA on main to cherry-pick (40-char SHA)'
+        required: true
+        type: string
+      target_branch:
+        description: 'Target frozen release branch (e.g. release-1.37)'
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  cherry-pick:
+    runs-on: ubuntu-latest
+    if: |
+      github.repository == 'GoogleCloudPlatform/gke-enterprise-mt' &&
+      (
+        github.event_name == 'workflow_dispatch' ||
+        (
+          github.event.issue.pull_request != null &&
+          startsWith(github.event.comment.body, '/cherry-pick ')
+        )
+      )
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Parse request and authorize actor
+        id: parse
+        env:
+          GH_TOKEN: ${{ secrets.BOT_PAT || secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          ACTOR: ${{ github.actor }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          INPUT_SHA: ${{ inputs.commit_sha }}
+          INPUT_BRANCH: ${{ inputs.target_branch }}
+        run: |
+          set -euo pipefail
+
+          # Verify caller has write/maintain/admin permission on the repo.
+          PERM=$(gh api "repos/${REPO}/collaborators/${ACTOR}/permission" --jq '.permission' 2>/dev/null || echo "none")
+          if [[ "${PERM}" != "admin" && "${PERM}" != "maintain" && "${PERM}" != "write" ]]; then
+            echo "Actor ${ACTOR} has permission '${PERM}'; write access required for /cherry-pick."
+            if [[ "${EVENT_NAME}" == "issue_comment" ]]; then
+              gh pr comment "${PR_NUMBER}" --repo "${REPO}" --body "@${ACTOR} Only repository maintainers with write access can trigger \`/cherry-pick\`."
+            fi
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ "${EVENT_NAME}" == "issue_comment" ]]; then
+            FIRST_LINE=$(printf '%s\n' "${COMMENT_BODY}" | head -n 1 | tr -d '\r')
+            if [[ ! "${FIRST_LINE}" =~ ^/cherry-pick[[:space:]]+(release-1\.[0-9]+)[[:space:]]*$ ]]; then
+              gh pr comment "${PR_NUMBER}" --repo "${REPO}" --body "Usage: \`/cherry-pick release-1.<minor>\` (for example, \`/cherry-pick release-1.37\`)."
+              echo "proceed=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            TARGET_BRANCH="${BASH_REMATCH[1]}"
+
+            PR_JSON=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}")
+            MERGED=$(printf '%s' "${PR_JSON}" | jq -r '.merged')
+            if [[ "${MERGED}" != "true" ]]; then
+              gh pr comment "${PR_NUMBER}" --repo "${REPO}" --body "Cannot cherry-pick PR #${PR_NUMBER} before it is merged."
+              echo "proceed=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            COMMIT_SHA=$(printf '%s' "${PR_JSON}" | jq -r '.merge_commit_sha')
+            ORIG_TITLE=$(printf '%s' "${PR_JSON}" | jq -r '.title' | tr '\r\n' ' ')
+            CP_BRANCH="cherry-pick-${PR_NUMBER}-to-${TARGET_BRANCH}"
+          else
+            if [[ ! "${INPUT_BRANCH}" =~ ^release-1\.[0-9]+$ ]]; then
+              echo "ERROR: target_branch must match release-1.<minor> (got: ${INPUT_BRANCH})" >&2
+              exit 1
+            fi
+            if [[ ! "${INPUT_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "ERROR: commit_sha must be a 40-character commit SHA (got: ${INPUT_SHA})" >&2
+              exit 1
+            fi
+            TARGET_BRANCH="${INPUT_BRANCH}"
+            COMMIT_SHA="${INPUT_SHA}"
+            ORIG_TITLE="commit ${COMMIT_SHA:0:8}"
+            CP_BRANCH="cherry-pick-${COMMIT_SHA:0:8}-to-${TARGET_BRANCH}"
+          fi
+
+          {
+            echo "proceed=true"
+            echo "target_branch=${TARGET_BRANCH}"
+            echo "commit_sha=${COMMIT_SHA}"
+            echo "cp_branch=${CP_BRANCH}"
+            echo "orig_title=${ORIG_TITLE}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout trusted repo
+        if: steps.parse.outputs.proceed == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.BOT_PAT || secrets.GITHUB_TOKEN }}
+
+      - name: Apply cherry-pick
+        id: apply
+        if: steps.parse.outputs.proceed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.BOT_PAT || secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+          TARGET_BRANCH: ${{ steps.parse.outputs.target_branch }}
+          COMMIT_SHA: ${{ steps.parse.outputs.commit_sha }}
+          CP_BRANCH: ${{ steps.parse.outputs.cp_branch }}
+        run: |
+          set -euo pipefail
+
+          comment_pr() {
+            if [[ "${EVENT_NAME}" == "issue_comment" ]]; then
+              gh pr comment "${PR_NUMBER}" --repo "${REPO}" --body "$1"
+            else
+              echo "$1"
+            fi
+          }
+
+          git config --local user.name "GKE MT Bot"
+          git config --local user.email "gke-mt-bot@google.com"
+
+          if ! git ls-remote --exit-code --heads origin "${TARGET_BRANCH}" >/dev/null 2>&1; then
+            comment_pr "Branch \`${TARGET_BRANCH}\` does not exist."
+            exit 1
+          fi
+
+          git fetch origin "refs/heads/${TARGET_BRANCH}:refs/remotes/origin/${TARGET_BRANCH}"
+
+          # Verify source commit exists on main.
+          if ! git merge-base --is-ancestor "${COMMIT_SHA}" origin/main; then
+            comment_pr "Commit \`${COMMIT_SHA}\` is not on \`main\`. Cherry-picks must originate from \`main\`."
+            exit 1
+          fi
+
+          # Block cherry-picking onto an actively auto-synced release branch.
+          MAIN_CLIENT_GO=$(awk '$1 == "k8s.io/client-go" {print $2; exit}' go.mod)
+          ACTIVE_MINOR=$(printf '%s' "${MAIN_CLIENT_GO}" | sed -nE 's/^v0\.([0-9]+)\.[0-9]+.*/\1/p')
+          if [[ "${TARGET_BRANCH}" == "release-1.${ACTIVE_MINOR}" ]] && git merge-base --is-ancestor "refs/remotes/origin/${TARGET_BRANCH}" origin/main; then
+            comment_pr "\`${TARGET_BRANCH}\` is the active release branch and automatically syncs from \`main\`. No cherry-pick is needed."
+            echo "applied=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git checkout -B "${CP_BRANCH}" "refs/remotes/origin/${TARGET_BRANCH}"
+
+          if ! git cherry-pick -x "${COMMIT_SHA}"; then
+            git cherry-pick --abort || true
+            comment_pr "$(cat <<EOF
+          Cherry-pick of \`${COMMIT_SHA:0:8}\` onto \`${TARGET_BRANCH}\` hit merge conflicts. Please cherry-pick manually:
+
+          \`\`\`bash
+          git fetch upstream
+          git checkout -b ${CP_BRANCH} upstream/${TARGET_BRANCH}
+          git cherry-pick -x ${COMMIT_SHA}
+          # resolve conflicts, run: bash hack/update-codegen.sh && go mod tidy && go mod vendor
+          git cherry-pick --continue
+          git push origin ${CP_BRANCH}
+          \`\`\`
+
+          Then open a PR against \`${TARGET_BRANCH}\` with the \`cherry-pick\` label.
+          EOF
+          )"
+            exit 1
+          fi
+
+          # Check if code or dependencies changed so we can re-run codegen/tidy/vendor.
+          NEEDS_CODEGEN=false
+          while IFS= read -r file; do
+            [[ -z "$file" ]] && continue
+            if [[ "$file" =~ ^(pkg/|cmd/|go\.mod$|go\.sum$|hack/update-codegen\.sh$) ]]; then
+              NEEDS_CODEGEN=true
+              break
+            fi
+          done < <(git diff --name-only "refs/remotes/origin/${TARGET_BRANCH}..HEAD")
+
+          echo "applied=true" >> "$GITHUB_OUTPUT"
+          echo "needs_codegen=${NEEDS_CODEGEN}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Go for target release branch
+        if: steps.apply.outputs.applied == 'true' && steps.apply.outputs.needs_codegen == 'true'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Refresh codegen and vendor if needed
+        if: steps.apply.outputs.applied == 'true' && steps.apply.outputs.needs_codegen == 'true'
+        env:
+          TARGET_BRANCH: ${{ steps.parse.outputs.target_branch }}
+        run: |
+          set -euo pipefail
+          TARGET_MINOR="${TARGET_BRANCH#release-1.}"
+          bash hack/update-codegen.sh
+          go mod tidy
+          go mod vendor
+
+          for mod in k8s.io/api k8s.io/apimachinery k8s.io/client-go; do
+            ver=$(awk -v m="$mod" '$1 == m {print $2; exit}' go.mod)
+            if [[ ! "$ver" =~ ^v0\.${TARGET_MINOR}\.[0-9]+ ]]; then
+              echo "ERROR: Cherry-pick shifted ${mod} to '${ver}', expected v0.${TARGET_MINOR}.* on ${TARGET_BRANCH}." >&2
+              exit 1
+            fi
+          done
+
+          if [ -n "$(git status --porcelain)" ]; then
+            git config --local user.name "GKE MT Bot"
+            git config --local user.email "gke-mt-bot@google.com"
+            git add .
+            git commit -m "Regenerate code and tidy modules for ${TARGET_BRANCH}"
+          fi
+
+      - name: Push cherry-pick branch and open PR
+        if: steps.apply.outputs.applied == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.BOT_PAT || secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+          TARGET_BRANCH: ${{ steps.parse.outputs.target_branch }}
+          COMMIT_SHA: ${{ steps.parse.outputs.commit_sha }}
+          CP_BRANCH: ${{ steps.parse.outputs.cp_branch }}
+          ORIG_TITLE: ${{ steps.parse.outputs.orig_title }}
+        run: |
+          set -euo pipefail
+
+          git push --force-with-lease origin "${CP_BRANCH}"
+
+          gh label create "cherry-pick" \
+            --repo "${REPO}" \
+            --description "Explicit cherry-pick onto a frozen release branch" \
+            --color "0e8a16" \
+            --force || true
+
+          if [[ "${EVENT_NAME}" == "issue_comment" ]]; then
+            CP_TITLE="cherry-pick #${PR_NUMBER} to ${TARGET_BRANCH}: ${ORIG_TITLE}"
+            SOURCE_LINE="Automated cherry-pick of #${PR_NUMBER} (\`${COMMIT_SHA:0:8}\`) onto \`${TARGET_BRANCH}\`."
+          else
+            CP_TITLE="cherry-pick ${COMMIT_SHA:0:8} to ${TARGET_BRANCH}"
+            SOURCE_LINE="Automated cherry-pick of \`${COMMIT_SHA}\` onto \`${TARGET_BRANCH}\`."
+          fi
+
+          CP_BODY=$(cat <<EOF
+          ${SOURCE_LINE}
+
+          (cherry picked from commit ${COMMIT_SHA})
+
+          Reviewers: verify Prow build/test and \`pr-policy-checks\` pass, then \`/lgtm\` and \`/approve\`.
+          Merging this PR will automatically cut the next \`v1.${TARGET_BRANCH#release-1.}.x\` tag on \`${TARGET_BRANCH}\`.
+          EOF
+          )
+
+          NEW_PR_URL=$(gh pr create \
+            --repo "${REPO}" \
+            --base "${TARGET_BRANCH}" \
+            --head "${CP_BRANCH}" \
+            --title "${CP_TITLE}" \
+            --label "cherry-pick" \
+            --body "${CP_BODY}")
+
+          if [[ "${EVENT_NAME}" == "issue_comment" ]]; then
+            gh pr comment "${PR_NUMBER}" --repo "${REPO}" --body "Opened cherry-pick PR for \`${TARGET_BRANCH}\`: ${NEW_PR_URL}"
+          else
+            echo "Opened cherry-pick PR for ${TARGET_BRANCH}: ${NEW_PR_URL}"
+          fi
